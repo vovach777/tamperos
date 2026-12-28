@@ -1,6 +1,7 @@
 // ТамперОС: воркер машины. Pyodide + /home в IndexedDB (IDBFS).
 // Протокол с главным потоком (machine.js), всё через postMessage:
-//   main → worker: {k:'init', ib?}            ib — SharedArrayBuffer для прерываний (опция)
+//   main → worker: {k:'init', runner?, hxzip?} runner — текст runner_tamperos.py, hxzip — ArrayBuffer hxbrowser.zip
+//                                             (их даёт скрипт из своих @resource; без них — fetch рядом с воркером)
 //                  {k:'tvp', id, doc}         прогнать ТВП-документ
 //                  {k:'py', id, code}         выполнить Python (консоль страницы)
 //                  {k:'put', id, files:[{path, data}]}  положить файлы в /home
@@ -14,14 +15,14 @@ const PYODIDE_URL = 'https://cdn.jsdelivr.net/pyodide/v0.27.2/full/';
 const HOME = '/home';
 const CWD = '/home';   // cwd = /home: загруженные файлы видны по относительным путям
 
-let py = null, ib = null, ready = null, hxBoot = null;
+let py = null, ib = null, ready = null, hxBoot = null, HXZIP = null;
 
 // hx грузится при первом запросе: sqlite3 из Pyodide и пакет hx (hxbrowser.zip рядом со страницей) в /opt/hxbrowser.
 function hxReady() {
   if (hxBoot) return hxBoot;
   hxBoot = (async () => {
     await py.loadPackage('sqlite3');
-    const z = new Uint8Array(await (await fetch('hxbrowser.zip', {cache: 'no-cache'})).arrayBuffer());
+    const z = HXZIP ? new Uint8Array(HXZIP) : new Uint8Array(await (await fetch('hxbrowser.zip', {cache: 'no-cache'})).arrayBuffer());
     py.FS.writeFile('/tmp/hxbrowser.zip', z);
     py.runPython(`
 import zipfile, shutil, sys, json, js
@@ -82,7 +83,8 @@ async function boot(msg) {
     ib = new Int32Array(msg.ib);
     py.setInterruptBuffer(ib);
   }
-  const src = await (await fetch('runner_tamperos.py', {cache: 'no-cache'})).text();
+  HXZIP = msg.hxzip || null;
+  const src = msg.runner || await (await fetch('runner_tamperos.py', {cache: 'no-cache'})).text();
   FS.writeFile('/tmp/runner_tamperos.py', src);
   py.runPython(`
 import sys, os, js
@@ -202,6 +204,10 @@ self.onmessage = (e) => {
   queue = queue.then(async () => {
     await ready;
     try {
+      // Сначала подтянуть /home из IndexedDB: если файлы менял кто-то ещё (другая вкладка-машина, старая копия),
+      // а мы запишем своё устаревшее представление обратно (syncfs(false)), чужие файлы сотрутся. Так в 0.3.0
+      // пропадал /home: при нескольких машинах выгрузка давала пустой zip.
+      await syncfs(true);
       const r = await handle(m);
       if (r && r.transfer) postMessage({k: 'done', id: m.id, data: r.data}, [r.data]);
       else postMessage({k: 'done', id: m.id, ...r});

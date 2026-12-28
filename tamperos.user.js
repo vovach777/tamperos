@@ -1,44 +1,34 @@
 // ==UserScript==
 // @name         ТамперОС
 // @namespace    tamperos
-// @version      0.3.0
-// @description  Харнесс в браузере: находит ТВП-таблицы в ответах любого чата и гоняет их на машине ТамперОС (Pyodide в отдельной вкладке).
+// @version      0.4.0
+// @description  Харнесс в браузере: своя машина (Pyodide) прямо на странице чата; находит ТВП в ответах, гоняет и петлёй отдаёт результат модели.
 // @match        *://*/*
 // @noframes
 // @run-at       document-start
+// @downloadURL  https://raw.githubusercontent.com/vovach777/tamperos/main/tamperos.user.js
+// @updateURL    https://raw.githubusercontent.com/vovach777/tamperos/main/tamperos.user.js
+// @resource     worker  https://raw.githubusercontent.com/vovach777/tamperos/main/worker.js
+// @resource     runner  https://raw.githubusercontent.com/vovach777/tamperos/main/runner_tamperos.py
+// @resource     hxzip   https://raw.githubusercontent.com/vovach777/tamperos/main/hxbrowser.zip
 // @grant        GM_setValue
 // @grant        GM_getValue
 // @grant        GM_deleteValue
-// @grant        GM_addValueChangeListener
-// @grant        GM_removeValueChangeListener
-// @grant        GM_openInTab
 // @grant        GM_registerMenuCommand
 // @grant        GM_setClipboard
 // @grant        GM_listValues
+// @grant        GM_getResourceText
+// @grant        GM_getResourceURL
 // @grant        GM_info
 // @grant        unsafeWindow
 // ==/UserScript==
 //
-// Один скрипт, две роли:
-//   * на странице машины (есть <meta name="tamperos-machine"> И адрес совпадает с настройкой) — ХОСТ;
-//   * на всех остальных сайтах — МОСТ.
-// Канал между вкладками — хранилище Tampermonkey (общее для всех доменов, CSP сайта его не касается):
-//   tos.hb            пульс хоста раз в секунду: {host, t, state}
-//   tos.req           запрос моста: {id, try, kind:'tvp', doc, from, t}
-//   tos.res.<id>      ответ хоста: {phase:'ack'} → {phase:'done', ok, result|error} или {phase:'done', n} + куски
-//   tos.res.<id>.<i>  куски большого ответа (строка JSON, по CHUNK символов)
-//   tos.opening       когда мост последний раз открывал машину (чтобы не открыть десять вкладок)
-//   tos.auto          {<host сайта>: true} — сайты, где ТВП гоняется сам, без кнопки
-//   tos.machineUrl    адрес страницы машины
+// Одна страница чата — один скрипт — своя машина (Pyodide в воркере) прямо в окружении этой страницы.
+// GitHub нужен только для обновлений скрипта и его ресурсов (@updateURL/@resource на raw.githubusercontent.com).
+// В хранилище Tampermonkey: tos.auto {<host>: true} — сайты с авто-прогоном; tos.win.<host>, tos.tl.<host>, tos.hx.<host>.
 (function () {
   'use strict';
-  const DEFAULT_MACHINE = 'https://vovach777.github.io/tamperos/';
-  const HB_FRESH_MS = 4000, OPEN_COOLDOWN_MS = 30000, ACK_MS = 3000, RES_MS = 180000, CHUNK = 200000;
-
-  const machineUrl = GM_getValue('tos.machineUrl', DEFAULT_MACHINE);
-  const here = location.origin + location.pathname;
-  const onMachineUrl = here.startsWith(machineUrl.replace(/[?#].*$/, ''));
-  let isMachine = false;   // окончательно решается, когда DOM готов (нужен <meta name="tamperos-machine">)
+  const VERSION = typeof GM_info !== 'undefined' && GM_info.script ? GM_info.script.version : '?';
   const rid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 
   // Журнал диагностики: в консоль с префиксом [tamperos] и в кольцевой буфер этой вкладки.
@@ -50,11 +40,6 @@
     for (const f of logSubs) try { f(line); } catch (_) {}
   }
 
-  GM_registerMenuCommand('ТамперОС: адрес машины…', () => {
-    const v = prompt('Адрес страницы машины ТамперОС', GM_getValue('tos.machineUrl', DEFAULT_MACHINE));
-    if (v) { GM_setValue('tos.machineUrl', v.trim()); alert('Сохранено. Обнови страницы, чтобы скрипт взял новый адрес.'); }
-  });
-
   // ===================================================================== ПЕРЕХВАТ ПОТОКА
   // Скрипт стартует на document-start, чтобы обернуть fetch/XHR/EventSource страницы раньше, чем сайт ими
   // воспользуется. Обёртка ничего не меняет и не отправляет: запрос уходит как был, а мы читаем КЛОН ответа.
@@ -65,7 +50,6 @@
   const capRe = (() => { const v = GM_getValue('tos.capture', ''); try { return v ? new RegExp(v, 'i') : null; } catch (_) { return null; } })();
   const AUTO_URL = /\/api\/|chat|complet|generat|messages|stream|conversation/i;
   function wantCapture(url, ct) {
-    if (onMachineUrl) return false;
     if (capRe) return capRe.test(url);
     return /event-stream|ndjson|x-stream/i.test(ct || '') || (AUTO_URL.test(url || '') && !/\.(js|css|png|svg|ico|woff2?)(\?|$)/i.test(url || ''));
   }
@@ -78,11 +62,14 @@
   function addChunk(c, text, bytes) {
     if (c.bytes > CAP_BYTES) { c.cut = true; return; }
     c.chunks.push({t: Date.now() - c.t0, text}); c.bytes += bytes != null ? bytes : text.length;
+    if (capHook) try { capHook(c, false); } catch (_) {}
   }
+  let capHook = null;   // мост подписывается: новый кусок / поток закончился → окно и hx, без опроса
   function finishCap(c, err) {
     c.done = true; c.error = err ? String(err) : null; c.ms = Date.now() - c.t0;
     const a = assemble(c); c.format = a.format; c.text = a.text;
     L(`поток #${c.id} ${c.kind} ${c.method} ${shortUrl(c.url)}: ${c.status} ${c.ct || '?'}, ${c.chunks.length} кусков, ${c.bytes} байт, ${c.ms} мс, формат ${c.format}, текст ${c.text.length} симв.${c.error ? ', ошибка ' + c.error : ''}`);
+    if (capHook) try { capHook(c, true); } catch (_) {}
   }
   const shortUrl = (u) => { try { const x = new URL(u, location.href); return x.host + x.pathname; } catch (_) { return String(u).slice(0, 80); } };
   // Текст ответа из одного JSON-события: самые частые места, где API кладут кусок ответа.
@@ -101,7 +88,11 @@
     return null;
   }
   // Сборка: SSE (строки data:), иначе NDJSON (по JSON на строку), иначе как есть.
-  function assemble(c) {
+  function assemble(c) {                // кэш по числу кусков: окно и hx спрашивают часто, а поток не изменился
+    if (c._an === c.chunks.length && c._ac) return c._ac;
+    c._an = c.chunks.length; return (c._ac = assemble0(c));
+  }
+  function assemble0(c) {
     const raw = c.chunks.map((x) => x.text).join('');
     const lines = raw.split(/\r?\n/);
     const data = lines.filter((l) => l.startsWith('data:')).map((l) => l.slice(5).replace(/^ /, ''));
@@ -121,7 +112,6 @@
     return {format: 'сырой текст', text: raw};
   }
   function installCapture() {
-    if (onMachineUrl) return;
     const W = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
     const how = [];
     try {
@@ -204,91 +194,13 @@
     L(`перехват: ${how.join(', ') || 'ничего'}${capRe ? ', шаблон ' + capRe : ', авто'} (${typeof unsafeWindow !== 'undefined' ? 'unsafeWindow' : 'window'})`);
   }
 
-  L(`старт ${typeof GM_info !== 'undefined' ? 'v' + GM_info.script.version : ''} адрес машины=${machineUrl}`);
+  L(`старт v${VERSION}`);
   installCapture();
   const whenReady = (f) => (document.readyState === 'loading' ? document.addEventListener('DOMContentLoaded', f, {once: true}) : f());
-  whenReady(() => {
-    isMachine = onMachineUrl && !!document.querySelector('meta[name="tamperos-machine"]');
-    L(`роль=${isMachine ? 'хост' : 'мост'}`);
-    if (isMachine) host(); else bridge();
-  });
-
-  // ===================================================================== ХОСТ
-  function host() {
-    const hostId = rid();
-    let pageState = 'loading', leader = false;
-    const seen = new Set();
-    const toPage = (o) => window.postMessage(JSON.stringify(o), location.origin);
-    // Журнал хоста идёт ещё и в «Журнал» на странице машины.
-    logSubs.add((line) => toPage({tos: 'log', text: line}));
-
-    // ВАЖНО: не сравнивать e.source с window. В Tampermonkey с @grant скрипт живёт в песочнице,
-    // его window — обёртка, а e.source — настоящее окно страницы, они никогда не равны.
-    // Из-за этого v0 выкидывал все ответы страницы, и мост висел на «машина считает…».
-    window.addEventListener('message', (e) => {
-      if (e.origin !== location.origin || typeof e.data !== 'string' || !e.data.startsWith('{"tos"')) return;
-      let m; try { m = JSON.parse(e.data); } catch (_) { return; }
-      if (m.tos === 'state') {
-        if (m.state !== pageState) L(`страница: ${pageState} → ${m.state}`);
-        pageState = m.state;
-      } else if (m.tos === 'res') {
-        L(`страница ответила на ${m.id}: ${m.ok ? 'ok' : 'ошибка ' + m.error}`);
-        sendRes(m.id, m.ok ? {ok: true, result: m.result} : {ok: false, error: m.error});
-      }
-    });
-    const hello = setInterval(() => toPage({tos: 'hello'}), 500);
-    toPage({tos: 'hello'});
-
-    // Пульс и выбор главной вкладки: если открыто две машины, работает одна, вторая ждёт.
-    function beat() {
-      const hb = GM_getValue('tos.hb', null);
-      if (!hb || hb.host === hostId || Date.now() - hb.t > HB_FRESH_MS) {
-        if (!leader) L(`эта вкладка — машина (host=${hostId})`);
-        leader = true;
-        GM_setValue('tos.hb', {host: hostId, t: Date.now(), state: pageState});
-      } else {
-        if (leader) L(`главной стала другая вкладка-машина (host=${hb.host}), эта ждёт`);
-        leader = false;
-      }
-      if (pageState !== 'loading') clearInterval(hello);
-      document.title = (leader ? '' : '(запасная) ') + 'ТамперОС — ' + pageState;
-    }
-    beat(); setInterval(beat, 1000);
-    window.addEventListener('beforeunload', () => {
-      const hb = GM_getValue('tos.hb', null);
-      if (hb && hb.host === hostId) GM_deleteValue('tos.hb');
-    });
-
-    GM_addValueChangeListener('tos.req', (name, oldV, req) => {
-      if (!req || !req.id) return;
-      if (!leader) return L(`запрос ${req.id} пропущен: эта вкладка запасная`);
-      if (seen.has(req.id)) return L(`запрос ${req.id} (попытка ${req.try}) уже взят`);
-      seen.add(req.id);
-      L(`запрос ${req.id} с ${req.from}: ${req.kind}, ${String(req.doc || '').length} симв., попытка ${req.try}; ack → страница`);
-      GM_setValue('tos.res.' + req.id, {phase: 'ack', host: hostId, t: Date.now()});
-      toPage({tos: 'req', id: req.id, kind: req.kind, doc: req.doc, from: req.from, path: req.path, hx: req.hx});
-    });
-
-    function sendRes(id, obj) {
-      const s = JSON.stringify(obj);
-      if (s.length <= CHUNK) { GM_setValue('tos.res.' + id, {phase: 'done', ...obj}); L(`ответ ${id} записан в tos.res.${id}, ${s.length} симв.`); return; }
-      const n = Math.ceil(s.length / CHUNK);
-      L(`ответ ${id}: ${s.length} симв., кусками ×${n}`);
-      for (let i = 0; i < n; i++) GM_setValue(`tos.res.${id}.${i}`, s.slice(i * CHUNK, (i + 1) * CHUNK));
-      GM_setValue('tos.res.' + id, {phase: 'done', n});
-    }
-  }
+  whenReady(() => bridge());
 
   // ===================================================================== МОСТ
   function bridge() {
-    let hb = GM_getValue('tos.hb', null);
-    L(`пульс при старте: ${hb ? `host=${hb.host} state=${hb.state} возраст=${Date.now() - hb.t} мс` : 'нет'}`);
-    GM_addValueChangeListener('tos.hb', (n, o, v) => {
-      if (!v) L('пульс снят (машина закрылась)');
-      else if (!hb || hb.host !== v.host || hb.state !== v.state) L(`пульс: host=${v.host} state=${v.state}`);
-      hb = v;
-    });
-    const alive = () => hb && Date.now() - hb.t < HB_FRESH_MS;
     const autoSites = () => GM_getValue('tos.auto', {});
     const isAuto = () => !!autoSites()[location.host];
 
@@ -311,9 +223,9 @@
       GM_setValue('tos.auto', a);
       alert(`Авто-прогон на ${location.host}: ${a[location.host] ? 'включён' : 'выключен'}. Обнови страницу.`);
     });
-    GM_registerMenuCommand('ТамперОС: открыть машину', () => GM_openInTab(machineUrl, {active: true}));
     GM_registerMenuCommand('ТамперОС: окно (показать / спрятать)', () => toggleWin());
-    GM_registerMenuCommand('ТамперОС: диагностика', () => showPanel('diag'));
+    GM_registerMenuCommand('ТамперОС: диагностика (сразу в буфер)', () => { showPanel('diag'); copyOut(diagText()); panel.shadowRoot.querySelector('.st').textContent = 'диагностика скопирована в буфер — вставь её в чат'; });
+    GM_registerMenuCommand('ТамперОС: показать поле ввода и кнопку', () => showInputs());
     GM_registerMenuCommand('ТамперОС: анализ страницы', () => showPanel('page'));
     GM_registerMenuCommand('ТамперОС: поток ответов (перехват)', () => showPanel('stream'));
     GM_registerMenuCommand('ТамперОС: шаблон адреса перехвата…', () => {
@@ -322,71 +234,123 @@
     });
     GM_registerMenuCommand('ТамперОС: запись изменений страницы', () => { showPanel('diag'); startRec(); });
 
-    // ---------- канал ----------
-    async function ensureMachine(say) {
-      if (alive()) return true;
-      const last = GM_getValue('tos.opening', 0);
-      if (Date.now() - last > OPEN_COOLDOWN_MS) {
-        GM_setValue('tos.opening', Date.now());
-        say('открываю машину в фоновой вкладке…');
-        L(`пульса нет — открываю ${machineUrl}`);
-        GM_openInTab(machineUrl, {active: false, insert: true, setParent: true});
-      } else say('жду машину…');
-      for (let i = 0; i < 90; i++) {           // до 90 с: первая загрузка Pyodide и перезагрузка от coi-serviceworker
-        await sleep(1000);
-        if (alive()) return true;
-      }
-      return false;
+    // ---------- машина: Pyodide в воркере прямо на этой странице ----------
+    // Одна страница чата — один скрипт — своя машина в окружении этой страницы. Никаких вкладок и каналов
+    // между ними. Воркер = worker.js из @resource скрипта (blob-адрес), Pyodide он тянет с cdn.jsdelivr.net,
+    // runner_tamperos.py и hxbrowser.zip тоже из @resource. /home — IndexedDB этого сайта (IDBFS), syncfs после
+    // каждой операции. Таймаут слота = воркер останавливается и поднимается заново (переменные ядра теряются).
+    // Машина поднимается только по первому запросу (▶, «Начать», вкладка «машина»): на обычных сайтах её нет.
+    const K = {w: null, state: 'не запущена', info: {}, seq: 0, waiting: new Map(), slot: null, slotTimer: null, ready: null, err: '', boots: 0, ib: null};
+    // Прерывание шага: если страница сама изолирована (crossOriginIsolated — заголовки COOP/COEP сайта), слот
+    // прерывается через SharedArrayBuffer (KeyboardInterrupt, ядро живёт). Иначе таймаут = перезапуск воркера.
+    // Изоляцию скрипт себе не добывает (никаких сервис-воркеров и внешних страниц): только если она уже есть.
+    const isolated = () => { try { return !!(self.crossOriginIsolated || (typeof unsafeWindow !== 'undefined' && unsafeWindow.crossOriginIsolated)); } catch (_) { return false; } };
+    const kMode = () => (K.ib ? 'прерывание шага' : 'таймаут = перезапуск');
+    const kSay = (s, extra) => { K.state = s; Object.assign(K.info, extra || {}); L('машина: ' + s); wantRender(); };
+    function res(name) { try { return GM_getResourceText(name); } catch (e) { return null; } }
+    async function resBuf(name) {
+      const u = GM_getResourceURL(name);
+      if (!u) throw new Error('нет ресурса ' + name);
+      const m = /^data:[^,]*;base64,(.*)$/.exec(u);       // data: разбираем сами: fetch(data:) может запретить CSP сайта
+      if (m) { const b = atob(m[1]), a = new Uint8Array(b.length); for (let i = 0; i < b.length; i++) a[i] = b.charCodeAt(i); return a.buffer; }
+      return (await fetch(u)).arrayBuffer();
     }
-
-    function request(kind, doc, say, extra) {
-      return new Promise(async (resolve) => {
-        if (!(await ensureMachine(say))) { L('машина не отозвалась за 90 с'); return resolve({ok: false, error: 'машина не отозвалась (нет пульса). Открой её через меню Tampermonkey.'}); }
-        const id = rid(), key = 'tos.res.' + id;
-        const t0 = Date.now();
-        let acked = false, ackHost = null, done = false, tries = 0;
-        const finish = (r) => {
-          if (done) return; done = true;
-          GM_removeValueChangeListener(lid); clearTimeout(tAll); clearInterval(watch);
-          GM_deleteValue(key);
-          L(`запрос ${id}: ${r.ok ? 'ответ получен' : 'ошибка: ' + r.error} за ${Date.now() - t0} мс`);
-          resolve(r);
-        };
-        const lid = GM_addValueChangeListener(key, (n, o, v) => {
-          if (!v) return;
-          L(`пришёл ${key}: phase=${v.phase}${v.host ? ' host=' + v.host : ''}${v.n ? ' кусков=' + v.n : ''}`);
-          if (v.phase === 'ack') { acked = true; ackHost = v.host; say('машина считает…'); return; }
-          if (v.phase !== 'done') return;
-          if (v.n) {                            // большой ответ кусками
-            let s = '';
-            for (let i = 0; i < v.n; i++) {
-              const part = GM_getValue(`${key}.${i}`, null);
-              GM_deleteValue(`${key}.${i}`);
-              if (part === null) return finish({ok: false, error: `потерян кусок ${i + 1}/${v.n} ответа`});
-              s += part;
-            }
-            try { return finish(JSON.parse(s)); } catch (e) { return finish({ok: false, error: 'битый ответ: ' + e}); }
-          }
-          finish(v);
+    function kStart() {
+      if (K.ready) return K.ready;
+      K.boots++;
+      K.ready = (async () => {
+        kSay('загрузка…');
+        const src = res('worker'), runner = res('runner');
+        if (!src || !runner) throw new Error('у скрипта нет ресурсов worker/runner (переустанови скрипт по ссылке)');
+        let hxzip = null;
+        try { hxzip = await resBuf('hxzip'); } catch (e) { L('hxbrowser.zip из ресурсов скрипта не прочитался: ' + e + ' — воркер попробует сам; без него не работает только вкладка hx v3'); }
+        const url = URL.createObjectURL(new Blob([src], {type: 'text/javascript'}));
+        let w;
+        try { w = new Worker(url); }
+        catch (e) {
+          try { w = new (unsafeWindow.Worker)(url); }
+          catch (e2) { throw new Error(`сайт не дал запустить воркер: ${e2.message || e.message} (обычно это CSP сайта: worker-src/script-src без blob:)`); }
+        }
+        K.w = w;
+        return new Promise((resolve, reject) => {
+          const t = setTimeout(() => reject(new Error('Pyodide не поднялся за 120 с (сеть до cdn.jsdelivr.net или CSP сайта: connect-src/script-src)')), 120000);
+          w.onerror = (e) => { clearTimeout(t); reject(new Error('воркер упал: ' + (e.message || 'ошибка загрузки') + ' — похоже, сайт (CSP) не пускает cdn.jsdelivr.net')); };
+          w.onmessage = (e) => {
+            const m = e.data;
+            if (m.k === 'ready') { clearTimeout(t); w.onmessage = onWorker; kSay('готова', {version: m.version}); resolve(true); return; }
+            if (m.k === 'bootfail') { clearTimeout(t); reject(new Error('Pyodide не поднялся: ' + m.error)); }
+          };
+          try { K.ib = isolated() && typeof SharedArrayBuffer === 'function' ? new Int32Array(new SharedArrayBuffer(4)) : null; } catch (_) { K.ib = null; }
+          L(`машина: режим ${kMode()} (crossOriginIsolated=${isolated()})`);
+          w.postMessage({k: 'init', runner, hxzip, ib: K.ib ? K.ib.buffer : undefined}, hxzip ? [hxzip] : []);
         });
-        const send = () => {
-          tries++;
-          GM_setValue('tos.req', {id, try: tries, kind, doc, from: location.host, t: Date.now(), ...(extra || {})});
-          L(`отправлен tos.req ${id}: ${kind}, ${String(doc).length} симв., попытка ${tries}, пульс ${hb ? `host=${hb.host} state=${hb.state} возраст=${Date.now() - hb.t} мс` : 'нет'}`);
-          setTimeout(() => {
-            if (acked || done) return;
-            L(`нет ack на ${id} за ${ACK_MS} мс (попытка ${tries})`);
-            if (tries < 3) send(); else finish({ok: false, error: 'машина не подтвердила запрос'});
-          }, ACK_MS);
-        };
-        // Вкладка-машина сменилась после подтверждения (перезагрузка coi-serviceworker, закрыли вкладку):
-        // запрос пропал вместе с ней, шлём заново новой машине.
-        const watch = setInterval(() => {
-          if (acked && !done && hb && hb.host !== ackHost && alive()) { L(`машина сменилась (${ackHost} → ${hb.host}), повтор ${id}`); acked = false; tries = 0; say('машина перезапустилась, повторяю…'); send(); }
-        }, 1000);
-        const tAll = setTimeout(() => finish({ok: false, error: 'нет ответа за ' + RES_MS / 1000 + ' с'}), RES_MS);
-        send();
+      })().catch((e) => { K.ready = null; K.err = e.message; if (K.w) { K.w.terminate(); K.w = null; } kSay('ошибка: ' + e.message); throw e; });
+      return K.ready;
+    }
+    function onWorker(e) {
+      const m = e.data;
+      if (m.k === 'slot') {
+        K.slot = m; clearTimeout(K.slotTimer);
+        K.slotTimer = setTimeout(() => {
+          if (K.ib) { Atomics.store(K.ib, 0, 2); K.slotTimer = setTimeout(kRestart, 1000); }   // SIGINT; не дошло за 1 с — перезапуск
+          else kRestart();
+        }, m.t * 1000);
+        return;
+      }
+      if (m.k === 'slotend') { clearTimeout(K.slotTimer); K.slot = null; return; }
+      const cb = K.waiting.get(m.id);
+      if (cb) { K.waiting.delete(m.id); cb(m); }
+      if (!K.waiting.size && K.state === 'считает…') kSay('готова');
+    }
+    function kRestart() {
+      const s = K.slot; K.slot = null;
+      L(`таймаут слота ${s ? `[${s.table}] строка ${s.n}, >${s.t}s` : ''}: воркер остановлен, поднимаю новый`);
+      if (K.w) K.w.terminate();
+      K.w = null; K.ready = null;
+      for (const [id, cb] of K.waiting) cb({k: 'killed', id, slot: s});
+      K.waiting.clear();
+      kSay('перезапуск после таймаута (переменные ядра потеряны)');
+      kStart().catch(() => {});
+    }
+    async function kCall(msg, transfer) {
+      await kStart();
+      return new Promise((resolve) => {
+        const id = ++K.seq; K.waiting.set(id, resolve);
+        if (K.state === 'готова') kSay('считает…');
+        K.w.postMessage({...msg, id}, transfer || []);
       });
+    }
+    // Запрос к машине этой страницы: {ok, result|error}.
+    async function request(kind, doc, say, extra) {
+      try {
+        if (!K.w) say && say('поднимаю машину (Pyodide, первый раз ~10–30 с)…');
+        if (kind === 'tvp') {
+          const r = await kCall({k: 'tvp', doc});
+          if (r.k === 'done') return {ok: true, result: {summary: r.summary, results: r.results, journal: r.journal}};
+          if (r.k === 'killed') {
+            const s = r.slot || {};
+            return {ok: true, result: {summary: `⏱ [${s.table}] строка ${s.n}: timeout >${s.t}s — таймаут останавливает воркер, ` +
+              `остаток прогона потерян\n📊 total: прогон прерван`, results: [], journal: '', killed: true}};
+          }
+          return {ok: false, error: 'машина: ' + r.error};
+        }
+        if (kind === 'save') {
+          const clean = String(extra.path || 'tamperos-diag/note.txt').replace(/^\/+/, '');
+          if (clean.split('/').includes('..')) throw new Error('плохой путь ' + extra.path);
+          const data = new TextEncoder().encode(String(doc)).buffer;
+          const r = await kCall({k: 'put', files: [{path: clean, data}]}, [data]);
+          if (r.k !== 'done') throw new Error(r.error || 'не записалось');
+          return {ok: true, result: {summary: 'сохранено: /home/' + clean, results: [], journal: ''}};
+        }
+        if (kind === 'hx') {
+          const a = extra.hx || {};
+          const r = await kCall({k: 'hx', op: a.op, sid: a.sid, goal: a.goal, reply: a.reply, text: a.text, contract: a.contract, again: a.again});
+          if (r.k === 'done') return {ok: true, result: {summary: 'hx ' + a.op, hx: r.hx}};
+          if (r.k === 'killed') return {ok: true, result: {summary: 'hx: шаг остановлен по таймауту', hx: {kind: 'killed'}}};
+          return {ok: false, error: r.error || 'hx не ответил'};
+        }
+        throw new Error('неизвестный вид запроса ' + kind);
+      } catch (e) { return {ok: false, error: e.message || String(e)}; }
     }
 
     // ---------- поиск ТВП на странице ----------
@@ -574,16 +538,26 @@
       q(box, '.sum').textContent = r.result.summary + `\nисточник: ${source}`;
       const rows = r.result.results || [];
       // «копировать сводку» — коротко, для пересылки модели: строки 📊 и провалы. «копировать всё» — для диагностики.
-      const fails = rows.filter((x) => !x[4]).map(([t, n, slot, shown]) => `[${t}] строка ${n}: \`${slot}\` → ${shown}`);
-      const short = r.result.summary + (fails.length ? '\n' + fails.join('\n') : '');
-      const full = () => [q(box, '.sum').textContent, '', '— слоты —', q(box, '.det').textContent, '', '— что мост отправил —', q(box, '.sent').textContent].join('\n');
+      const short = shortReport(r.result);
+      const full = () => fullReport(r.result, source, doc);
       const btnCopy = (cls, text) => { const b = q(box, cls); b.hidden = false; b.onclick = () => { copyOut(typeof text === 'function' ? text() : text); say('скопировано'); }; };
       btnCopy('.cs', short); btnCopy('.ca', full);
       const det = q(box, 'details');
       det.hidden = !rows.length;
-      q(box, '.det').textContent = rows.map(([t, n, slot, shown, ok, why]) =>
+      q(box, '.det').textContent = slotsText(r.result);
+    }
+    // Тексты отчёта прогона. «копировать всё» = fullReport: его же ТВП-петля отправляет модели.
+    function slotsText(res) {
+      return (res.results || []).map(([t, n, slot, shown, ok, why]) =>
         `${ok ? '✓' : '✗'} [${t}] ${n}: ${slot}  →  ${shown}${why && why !== shown ? '  (' + why + ')' : ''}`).join('\n') +
-        (r.result.journal ? `\njournal = ${r.result.journal}` : '');
+        (res.journal ? `\njournal = ${res.journal}` : '');
+    }
+    function shortReport(res) {
+      const fails = (res.results || []).filter((x) => !x[4]).map(([t, n, slot, shown]) => `[${t}] строка ${n}: \`${slot}\` → ${shown}`);
+      return res.summary + (fails.length ? '\n' + fails.join('\n') : '');
+    }
+    function fullReport(res, source, doc) {
+      return [res.summary + `\nисточник: ${source}`, '', '— слоты —', slotsText(res), '', '— что мост отправил —', `[источник: ${source}]\n` + doc].join('\n');
     }
 
     // ---------- диагностика и анализ страницы ----------
@@ -593,13 +567,28 @@
       return [
         `ТамперОС диагностика · ${new Date().toISOString()} · ${location.href}`,
         `скрипт: ${typeof GM_info !== 'undefined' ? GM_info.script.version + ' · ' + GM_info.scriptHandler + ' ' + GM_info.version : '?'}`,
-        `адрес машины: ${machineUrl}`,
-        `пульс: ${hb ? `host=${hb.host} state=${hb.state} возраст=${now - hb.t} мс (${alive() ? 'живой' : 'старый'})` : 'нет'}`,
+        `машина на этой странице: ${K.state} · режим ${K.w ? kMode() : (isolated() ? 'будет прерывание шага' : 'будет таймаут = перезапуск')}${K.info.version ? ' · Pyodide ' + K.info.version : ''}${K.boots ? ' · запусков ' + K.boots : ''}${K.err ? ' · последняя ошибка: ' + K.err : ''}`,
         `авто-прогон здесь: ${isAuto() ? 'вкл' : 'выкл'}`,
         `перехват: ${capRe ? 'шаблон ' + capRe : 'авто'}; потоков поймано ${CAPS.length}${CAPS.length ? ': ' + CAPS.map((c) => `#${c.id} ${shortUrl(c.url)} ${c.done ? c.bytes + ' байт' : 'идёт'}`).join(', ') : ''}`,
         keys ? `ключи хранилища: ${keys.join(', ')}` : '',
+        ...inputsText(),
+        `ТВП-петля: ${tl.on ? 'вкл' : 'выкл'}, шагов подряд ${tl.steps}, ${tl.status}`,
         '', '— журнал этой вкладки —', ...LOG,
       ].filter((x) => x !== '').join('\n');
+    }
+    // Поле ввода и кнопка «отправить», как их нашёл мост (подсветка: меню «ТамперОС: показать поле ввода и кнопку»).
+    function inputsText() {
+      const el = inputBox(), b = el && sendBtn(el);
+      return [`поле ввода: ${el ? hxPath(el) : 'НЕ НАЙДЕНО (ищу ' + SELX.input + ')'}`,
+        `кнопка «отправить»: ${b ? hxPath(b) + `  «${label(b).slice(0, 40)}»` : el ? 'не найдена — отправка нажатием Enter в поле' : '—'}`];
+    }
+    function showInputs() {
+      unmark();
+      const el = inputBox(), b = el && sendBtn(el);
+      if (el) mark(el, '#06c', 'поле ввода ТамперОС'); if (b) mark(b, '#c60', 'отправить');
+      L(inputsText().join(' · '));
+      setTimeout(unmark, 8000);
+      if (!el) alert('Поле ввода не найдено. Пришли «ТамперОС: диагностика» (она уже в буфере).');
     }
     // Путь в DOM, как в диагностике hx: элемент и его предки снизу вверх, с id/class/role/aria-label/data-*.
     const cut = (x, n) => (x.length > n ? x.slice(0, n) + ' …[' + x.length + ']' : x);
@@ -888,9 +877,17 @@
     // из потоков и со страницы с кнопкой ▶ (прогон не зависит от того, нашлась ли кнопка в DOM), журнал.
     // Само появляется, только когда пойман поток или найден документ, чтобы не мешать на обычных сайтах.
     const WKEY = 'tos.win.' + location.host;
-    let win = null, wstate = Object.assign({x: null, y: 80, collapsed: false, hidden: false, tab: 'streams', opened: false}, GM_getValue(WKEY, {}));
+    let win = null, wstate = Object.assign({x: null, y: 80, collapsed: false, hidden: false, tab: 'loop', opened: false}, GM_getValue(WKEY, {}));
     const saveW = () => GM_setValue(WKEY, wstate);
     const docBoxes = new Map();   // ключ документа → коробка прогона в окне
+    let lastClusters = [];        // документы ТВП со страницы по последнему скану (окно не ищет заново)
+    // Окно рисуется только по событию (новый кусок потока, скан страницы, машина, hx), не чаще 4 раз в секунду
+    // и только когда видно. В простое ни одного таймера.
+    let rTimer = null;
+    function wantRender(ms) {
+      if (rTimer || (win ? wstate.hidden : wstate.hidden || !(CAPS.length || lastClusters.length))) return;
+      rTimer = setTimeout(() => { rTimer = null; try { renderWin(); } catch (e) { L('окно: ' + e); } }, ms || 250);
+    }
     function toggleWin() {
       wstate.hidden = !!(win && !wstate.hidden && win.isConnected); wstate.opened = true; saveW();
       if (!wstate.hidden) { ensureWin(true); renderWin(); } else if (win) win.style.display = 'none';
@@ -907,6 +904,7 @@
         .w{font:12px/1.4 ui-monospace,Menlo,Consolas,monospace;width:450px;max-width:95vw;background:#fff;color:#111;border:2px solid #6a6;border-radius:8px;box-shadow:0 4px 20px #0006;overflow:hidden}
         @media (prefers-color-scheme: dark){.w{background:#111;color:#cfc}}
         .hd{cursor:grab;background:#6a6;color:#fff;padding:3px 6px;display:flex;gap:6px;align-items:center;user-select:none;touch-action:none}
+        .hd .v{font-size:15px;font-weight:bold}
         .hd .t{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
         .hd button{font:inherit;cursor:pointer;background:#fff3;color:#fff;border:0;border-radius:3px;padding:0 6px}
         .tabs{display:flex;gap:4px;padding:4px 6px;border-bottom:1px solid #8884}
@@ -916,9 +914,9 @@
         .it{border-bottom:1px dashed #8886;padding:4px 0}
         .it pre{white-space:pre-wrap;margin:2px 0;max-height:12em;overflow:auto;opacity:.85}
         .muted{opacity:.6}
-      </style><div class="w"><div class="hd"><span class="t">ТамперОС</span><button class="min" title="свернуть">_</button><button class="cls" title="спрятать (вернуть: меню Tampermonkey → ТамперОС: окно)">×</button></div>
-        <div class="main"><div class="tabs"><button data-t="streams">потоки</button><button data-t="docs">документы ТВП</button><button data-t="hx">hx</button><button data-t="log">журнал</button><button class="rep">отчёты…</button></div>
-        <div class="bd"><div class="p streams"></div><div class="p docs"></div><div class="p hx"></div><pre class="p log"></pre></div></div></div>`;
+      </style><div class="w"><div class="hd"><span class="v"></span><span class="t">ТамперОС</span><button class="min" title="свернуть">_</button><button class="cls" title="спрятать (вернуть: меню Tampermonkey → ТамперОС: окно)">×</button></div>
+        <div class="main"><div class="tabs"><button data-t="loop">ТВП-петля</button><button data-t="streams">потоки</button><button data-t="docs">документы ТВП</button><button data-t="hx">hx v3</button><button data-t="machine">машина</button><button data-t="log">журнал</button><button class="rep">отчёты…</button></div>
+        <div class="bd"><div class="p loop"></div><div class="p streams"></div><div class="p docs"></div><div class="p hx"></div><div class="p machine"></div><pre class="p log"></pre></div></div></div>`;
       document.documentElement.appendChild(win);
       const $ = (c) => sh.querySelector(c), hd = $('.hd');
       let grab = null;
@@ -932,6 +930,7 @@
       const drop = () => { if (grab) { grab = null; saveW(); } };
       hd.addEventListener('pointerup', drop); hd.addEventListener('pointercancel', drop);
       $('.min').onclick = () => { wstate.collapsed = !wstate.collapsed; saveW(); renderWin(); };
+      $('.v').title = 'версия скрипта ТамперОС';
       $('.cls').onclick = () => { wstate.hidden = true; saveW(); win.style.display = 'none'; };
       sh.querySelectorAll('.tabs button[data-t]').forEach((b) => { b.onclick = () => { wstate.tab = b.dataset.t; saveW(); renderWin(); }; });
       $('.rep').onclick = () => showPanel('page');
@@ -952,17 +951,21 @@
     }
     const firstLine = (d) => (d.split('\n').find((l) => /!table:/.test(l)) || d.split('\n')[0] || '').trim();
     function renderWin() {
-      const any = CAPS.length || clusters().length;
+      const cs = lastClusters;
+      const any = CAPS.length || cs.length || tl.on;
       if (!win && !(any && !wstate.hidden)) return;
       if (!ensureWin(false)) return;
+      if (wstate.hidden) return;
       const sh = win.shadowRoot;
+      sh.querySelector('.v').textContent = 'v' + VERSION;
       sh.querySelector('.main').style.display = wstate.collapsed ? 'none' : '';
       sh.querySelectorAll('.tabs button[data-t]').forEach((b) => b.classList.toggle('on', b.dataset.t === wstate.tab));
       sh.querySelectorAll('.p').forEach((p) => { p.style.display = p.classList.contains(wstate.tab) ? '' : 'none'; });
-      const cs = clusters(), sd = streamDocs();
-      sh.querySelector('.t').textContent = `ТамперОС · перехват: ${capWhat || 'нет'} · потоков ${CAPS.length} · документов ${sd.length + cs.length} · пульс ${alive() ? hb.state : 'нет'}`;
+      const sd = streamDocs();
+      sh.querySelector('.t').textContent = `ТамперОС · машина ${K.state}${K.w || K.ready ? ' (' + kMode() + ')' : ''} · перехват: ${capWhat || 'нет'} · потоков ${CAPS.length} · документов ${sd.length + cs.length}`;
       if (wstate.collapsed) return;
       if (wstate.tab === 'streams') {
+        if (CAPS.some((c) => !c.done)) wantRender(1000);     // «идёт N с» — только пока поток идёт
         const box = sh.querySelector('.streams');
         if (!CAPS.length) { box.innerHTML = ''; const m = document.createElement('div'); m.className = 'muted'; m.textContent = 'Потоков пока нет. Отправь сообщение в чат: если строка не появится, перехват на этом сайте не работает — пришли «ТамперОС: диагностика».'; box.appendChild(m); return; }
         box.textContent = '';
@@ -980,7 +983,8 @@
         const items = sd.map((x) => ({key: x.key, label: x.source, get: () => ({doc: x.doc, source: x.source}), doc: x.doc}));
         cs.forEach((c, i) => {
           const root = rootOf(c, cs);
-          items.push({key: 'd' + i + ':' + serialize(root).length, label: 'страница, документ ' + (i + 1), get: () => pick(root, serialize(root)), doc: serialize(root)});
+          const doc = serialize(root);
+          items.push({key: 'd' + i, label: 'страница, документ ' + (i + 1), get: () => pick(root, serialize(root)), doc});
         });
         if (!items.length) { box.textContent = 'Документов ТВП пока не видно ни в потоках, ни на странице.'; return; }
         const keep = new Set(items.map((x) => x.key));
@@ -991,18 +995,22 @@
           if (!b) {
             b = makeBox(box, true);
             q(b, '.st').textContent = `${x.label}: ${firstLine(x.doc)}`;
-            q(b, '.go').onclick = () => run(b, x.get());
             docBoxes.set(x.key, b);
           }
+          q(b, '.go').onclick = () => run(b, x.get());
         }
+      } else if (wstate.tab === 'loop') {
+        tlPanel(sh.querySelector('.loop'));
       } else if (wstate.tab === 'hx') {
         hxPanel(sh.querySelector('.hx'));
+      } else if (wstate.tab === 'machine') {
+        mPanel(sh.querySelector('.machine'));
       } else if (wstate.tab === 'log') {
         const l = sh.querySelector('.log');
         if (!l.textContent) l.textContent = LOG.join('\n') + '\n';
       }
     }
-    setInterval(() => { try { renderWin(); } catch (e) { L('окно: ' + e); } }, 1000);
+    capHook = (c, fin) => { wantRender(); if (fin) { hxKick(0); tlKick(0); } };
 
     // ---------- харнесс hx в чате (как мост hx, но исполнитель — машина в браузере, без сервера) ----------
     // Порядок тот же, что у hx_bridge.user.js: New берёт цель из поля ввода, создаёт сессию и вставляет стартовый текст
@@ -1047,11 +1055,14 @@
       return el;
     }
     const readInput = () => { const el = inputBox(); return el ? (el.tagName === 'TEXTAREA' ? el.value : vis(el)) : ''; };
-    function pressSend(el) {
+    function sendBtn(el) {
       const root = el.closest('form') || el.parentElement && el.parentElement.parentElement || document;
       const btns = Array.from(root.querySelectorAll('button')).filter((b) => !b.disabled && !isOurs(b));
       const name = (b) => (b.getAttribute('aria-label') || '') + ' ' + (b.title || '');
-      const btn = btns.find((b) => /send|submit|отправ/i.test(name(b))) || btns.filter((b) => b.type === 'submit' && !/attach|upload|file|image/i.test(name(b))).pop();
+      return btns.find((b) => /send|submit|отправ/i.test(name(b))) || btns.filter((b) => b.type === 'submit' && !/attach|upload|file|image/i.test(name(b))).pop() || null;
+    }
+    function pressSend(el) {
+      const btn = sendBtn(el);
       if (btn) { btn.click(); return; }
       el.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true}));
     }
@@ -1063,7 +1074,7 @@
       if (send) setTimeout(() => pressSend(el), 250);
       return true;
     }
-    const hxSay = (t) => { hxStatus = t; L('hx: ' + t); };
+    const hxSay = (t) => { hxStatus = t; L('hx: ' + t); wantRender(); };
     const generating = () => Array.from(document.querySelectorAll(SELX.stop)).some((b) => !isOurs(b));
     // Точный текст последнего ответа: поток, пришедший после нашей вставки; иначе кнопка Copy у последнего ответа.
     function hxStreamReply() {
@@ -1134,11 +1145,20 @@
     async function hxGoOn() {
       try { await hxCall('go_on'); hxLimit = null; const el = inputBox(); if (el && readInput().trim()) pressSend(el); hxSentAt = Date.now(); hxSay('лимит снят, отправлено'); } catch (e) { hxSay('💥 ' + e.message); }
     }
-    let hxStable = 0, hxSeen = '';
-    setInterval(() => {
+    // Без опроса: проверка идёт после изменений страницы (не чаще раза в 1,5 с) и когда поток ответа закончился,
+    // и только если в этой вкладке выбрана сессия hx. Отпечаток — по textContent (innerText заставляет браузер
+    // пересчитывать раскладку); видимый текст берётся, только когда отпечаток изменился.
+    let hxSeen = '', hxStepped = '', hxUserTc = '', hxTimer = null;
+    function hxKick(ms) {
+      if (!hx.session || hxTimer) return;
+      hxTimer = setTimeout(() => { hxTimer = null; try { hxTick(); } catch (e) { L('hx: ' + e); } }, ms == null ? 1500 : ms);
+    }
+    function hxTick() {
       if (!hx.session) return;
       const u = lastOfSel(SELX.user);                // сообщения человека — в журнал сессии, как в hx (/user)
-      if (u) {
+      const utc = u ? hhash(u.textContent || '') : '';
+      if (u && utc !== hxUserTc) {
+        hxUserTc = utc;
         const t = vis(u).trim(), h = hhash(hnorm(t));
         if (t && h !== hxLastUser) {
           hxLastUser = h; GM_setValue('tos.hx.user.' + location.host, h);
@@ -1150,11 +1170,11 @@
       if (hxStreamReply()) { hxStep(true); return; }       // поток ответа завершён — шаг
       if (CAPS.length) return;                          // на сайте есть потоки: ждём поток, а не разметку
       const el = lastOfSel(SELX.assistant);
-      const now = el ? hhash(vis(el)) : '';
-      if (!now || generating()) { hxStable = 0; return; }
-      if (now === hxSeen) hxStable++; else { hxSeen = now; hxStable = 0; }
-      if (hxStable === 3) hxStep(true);
-    }, 700);
+      const now = el ? hhash(el.textContent || '') : '';
+      if (!now || generating()) { hxSeen = ''; if (now) hxKick(); return; }
+      if (now !== hxSeen) { hxSeen = now; hxKick(2000); return; }   // ответ мог ещё расти: проверить ещё раз
+      if (now !== hxStepped) { hxStepped = now; hxStep(true); }    // 2 с без изменений — шаг
+    }
     function hxPanel(box) {
       if (!box.firstChild) {
         box.innerHTML = `<div><input class="ses" placeholder="имя сессии" size="14"> <button class="new" title="цель = текст в поле ввода чата (пусто: модель спросит); стартовый текст вставится в поле ввода">New</button>
@@ -1166,7 +1186,7 @@
         $('.ses').onchange = () => { hx.session = $('.ses').value.trim(); saveHx(); hxLastUser = GM_getValue('tos.hx.user.' + location.host, ''); };
         $('.snd').checked = hx.send;
         $('.snd').onchange = () => { hx.send = $('.snd').checked; saveHx(); };
-        $('.lp').onchange = () => { hxLoop = $('.lp').checked; hxSteps = 0; hxSay(hxLoop ? 'петля: жду ответ модели' : 'петля выключена'); };
+        $('.lp').onchange = () => { hxLoop = $('.lp').checked; hxSteps = 0; hxSay(hxLoop ? 'петля: жду ответ модели' : 'петля выключена'); if (hxLoop) { hxStepped = hxSeen = ''; hxKick(0); } };
         $('.new').onclick = () => hxNew(); $('.stp').onclick = () => hxStep(false); $('.res').onclick = () => hxResume(); $('.go').onclick = () => hxGoOn();
       }
       const $ = (c) => box.querySelector(c);
@@ -1174,6 +1194,198 @@
       $('.go').hidden = !hxLimit;
       $('.st').textContent = `${hx.session ? 'сессия ' + hx.session + ' · ' : ''}${hxStatus}`;
       $('.obs').textContent = hxLastObs ? cut(hxLastObs, 1500) : '';
+    }
+
+    // ---------- вкладка «машина»: состояние, /home (IndexedDB этого сайта), загрузка, zip, консоль ----------
+    let mFilesAt = 0;
+    async function mFiles(box) {
+      const r = await kCall({k: 'ls'});
+      const f = r.files || [];
+      box.querySelector('.files').textContent = f.length ? f.map(([p, n]) => `${p}  (${n} б)`).join('\n') : '(пусто)';
+      mFilesAt = Date.now();
+    }
+    async function mPut(box, list) {
+      const files = [];
+      for (const f of list) files.push({path: f.webkitRelativePath || f.name, data: await f.arrayBuffer()});
+      const r = await kCall({k: 'put', files}, files.map((f) => f.data));
+      box.querySelector('.ms').textContent = r.k === 'done' ? `загружено файлов: ${r.count}` : 'ошибка: ' + r.error;
+      mFiles(box);
+    }
+    function mPanel(box) {
+      if (!box.firstChild) {
+        box.innerHTML = `<div class="ms0"></div>
+          <div><button class="up">запустить</button> <button class="rs" title="остановить воркер и поднять заново (переменные ядра пропадут, /home останется)">перезапустить</button>
+          <button class="ls">обновить список</button> <button class="dz">выгрузить /home в zip</button></div>
+          <div>загрузить: <label>файлы <input type="file" class="uf" multiple></label> <label>папку <input type="file" class="ud" webkitdirectory multiple></label> <label>zip <input type="file" class="uz" accept=".zip"></label></div>
+          <pre class="files">(список появится после запуска)</pre>
+          <div><textarea class="code" rows="3" style="width:100%;box-sizing:border-box">import sys, os
+print(sys.version)
+os.listdir('.')</textarea><button class="run">выполнить Python</button></div><pre class="out"></pre><div class="ms"></div>`;
+        const $ = (c) => box.querySelector(c), say = (t) => { $('.ms').textContent = t; };
+        $('.up').onclick = () => kStart().then(() => mFiles(box)).catch((e) => say('💥 ' + e.message));
+        $('.rs').onclick = () => { if (K.w) K.w.terminate(); K.w = null; K.ready = null; for (const [id, cb] of K.waiting) cb({k: 'fail', id, error: 'перезапуск'}); K.waiting.clear(); kStart().then(() => mFiles(box)).catch((e) => say('💥 ' + e.message)); };
+        $('.ls').onclick = () => mFiles(box).catch((e) => say('💥 ' + e.message));
+        $('.uf').onchange = (e) => mPut(box, e.target.files);
+        $('.ud').onchange = (e) => mPut(box, e.target.files);
+        $('.uz').onchange = async (e) => {
+          const f = e.target.files[0]; if (!f) return;
+          const data = await f.arrayBuffer();
+          const r = await kCall({k: 'unzip', data}, [data]);
+          say(r.k === 'done' ? `распаковано записей: ${r.count}` : 'ошибка zip: ' + r.error); mFiles(box);
+        };
+        $('.dz').onclick = async () => {
+          const r = await kCall({k: 'zip'});
+          if (r.k !== 'done') return say('ошибка zip: ' + r.error);
+          const a = document.createElement('a');
+          a.href = URL.createObjectURL(new Blob([r.data], {type: 'application/zip'}));
+          a.download = `tamperos-home-${location.host}-${new Date().toISOString().slice(0, 10)}.zip`;
+          document.body.appendChild(a); a.click(); a.remove();
+          setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+          say(`zip: ${r.data.byteLength} байт`);
+        };
+        $('.run').onclick = async () => {
+          const r = await kCall({k: 'py', code: $('.code').value});
+          $('.out').textContent = r.k === 'done' ? (r.out + (r.value ? '→ ' + r.value : '')) : r.k === 'killed' ? '⏱ остановлено' : '💥 ' + r.error;
+          mFiles(box);
+        };
+      }
+      box.querySelector('.ms0').textContent = `машина этой страницы: ${K.state}${K.info.version ? ' · Pyodide ' + K.info.version : ''} · /home хранится в IndexedDB сайта ${location.host}`;
+      if (K.w && K.state === 'готова' && Date.now() - mFilesAt > 3000) mFiles(box).catch(() => {});
+    }
+
+    // ---------- ТВП-петля: харнесс как hx, но язык вычислений — ТВП ----------
+    // «Начать»: стартовый промпт (формат ТВП + правила + цель) в поле ввода и отправка. Дальше по кругу:
+    // ответ модели (из перехваченного потока, иначе кнопка Copy сайта, иначе разметка экрана) → документ ТВП →
+    // прогон на машине → отчёт «копировать всё» в поле ввода → отправка. Остановки как в hx: TL_MAX шагов подряд
+    // (результат остаётся в поле, «дальше» отправляет), «стоп», DONE модели, ответ без документа (ждём тебя).
+    // Стартовый промпт — черновик (пример внутри прогнан раннером: 3/3); формулировку утверждает Владимир.
+    const TL_PROMPT = (goal) => `Ты подключена к реальной машине. Документы ТВП, которые ты пишешь, по-настоящему выполняются, результат приходит тебе следующим сообщением как есть.
+
+ФОРМАТ ТВП (строго, свой не изобретай):
+- Весь документ оформляй одним блоком кода.
+- !init: ключ=значение через запятую, только в начале. Пример: !init: TIMEOUT=5
+- !def имя(аргументы) — без двоеточия в конце, тело с отступом на следующих строках. Сюда выноси import, try/except и всё многострочное.
+- !table: имя — перед каждой таблицей.
+- Таблица markdown. Слот — ячейка с кодом в обратных кавычках:
+  \`!выражение\` — вычисление, результат сохраняется как prep__<таблица>__<номер> (номер считается с 1 по успешным вычислениям);
+  \`!?выражение\` — проверка, должна вернуть True.
+- В слоте одно выражение, без return и import.
+
+ПРИМЕР (рабочий):
+!init: TIMEOUT=5
+!def two()
+    return 1 + 1
+!def try_sh()
+    import subprocess
+    try:
+        return subprocess.run(["sh", "-c", "echo hi"], capture_output=True, text=True).stdout
+    except Exception as e:
+        return type(e).__name__ + ": " + str(e)
+!table: demo
+| что | слот |
+|---|---|
+| вычисление | \`!two()\` |
+| проверка | \`!?prep__demo__1 == 2\` |
+| шелл | \`!try_sh()\` |
+
+ПРАВИЛА:
+1. Не выдумывай результаты. Не знаешь — проверь слотом.
+2. Один ответ — один документ. Перед ним одна строка: что проверяешь и гипотеза.
+3. Пришли провалы — сначала разберись почему, потом чини. Тот же документ не повторяй.
+4. Когда цель достигнута — напиши DONE и итог списком, без документа.
+
+ЦЕЛЬ: ${goal || 'спроси меня, какая цель.'}`;
+    const TLK = 'tos.tl.' + location.host, TL_MAX = 15;
+    const tl = Object.assign({goal: '', send: true}, GM_getValue(TLK, {}), {on: false, busy: false, steps: 0, sentAt: 0, lastCap: 0, status: 'не запущена', last: '', limit: false, seen: '', stepped: '', timer: null});
+    const saveTl = () => GM_setValue(TLK, {goal: tl.goal, send: tl.send});
+    const tlSay = (t) => { tl.status = t; L('ТВП-петля: ' + t); wantRender(); };
+    function tlPaste(text, send) {
+      const el = setInput(text);
+      if (!el) { tlSay('нет поля ввода на странице: «ТамперОС: показать поле ввода и кнопку»'); return false; }
+      tl.sentAt = Date.now(); tl.lastCap = CAPS.length ? CAPS[CAPS.length - 1].id : 0;
+      if (send) setTimeout(() => pressSend(el), 250);
+      return true;
+    }
+    function tlStart() {
+      const goal = (tl.goal || readInput()).trim();
+      if (!tlPaste(TL_PROMPT(goal), tl.send)) return;
+      tl.on = true; tl.steps = 0; tl.limit = false; tl.seen = tl.stepped = '';
+      tlSay(tl.send ? 'стартовый промпт отправлен, жду ответ модели' : 'стартовый промпт в поле ввода: отправь его');
+    }
+    function tlStop(why) { tl.on = false; clearTimeout(tl.timer); tl.timer = null; tlSay(why || 'остановлена'); }
+    function tlGoOn() {
+      const el = inputBox(); if (!el) return tlSay('нет поля ввода');
+      tl.limit = false; tl.steps = 0; tl.on = true;
+      tl.sentAt = Date.now(); tl.lastCap = CAPS.length ? CAPS[CAPS.length - 1].id : 0;
+      pressSend(el); tlSay('дальше: отправлено, жду ответ');
+    }
+    function tlStreamReply() {
+      for (let i = CAPS.length - 1; i >= 0; i--) {
+        const c = CAPS[i];
+        if (c.id <= tl.lastCap || !c.done || c.t0 + 1000 < tl.sentAt) continue;
+        if ((c.text || '').trim()) return c;
+      }
+      return null;
+    }
+    function tlKick(ms) {
+      if (!tl.on || tl.timer) return;
+      tl.timer = setTimeout(() => { tl.timer = null; try { tlTick(); } catch (e) { L('ТВП-петля: ' + e); } }, ms == null ? 1500 : ms);
+    }
+    function tlTick() {
+      if (!tl.on || tl.busy || tl.limit) return;
+      const c = tlStreamReply();
+      if (c) { tl.lastCap = c.id; return tlStep(c.text, `поток #${c.id}`); }
+      if (CAPS.length) return;                       // сайт отдаёт ответы потоком: ждём поток, а не разметку
+      const el = lastOfSel(SELX.assistant);
+      if (!el || Date.now() - tl.sentAt < 1500) return;
+      const now = hhash(el.textContent || '');
+      if (generating()) { tl.seen = ''; tlKick(); return; }
+      if (now !== tl.seen) { tl.seen = now; tlKick(2000); return; }   // ответ мог ещё расти
+      if (now === tl.stepped) return;
+      tl.stepped = now;
+      viaCopy(copyBtnFor(el)).then((raw) => tlStep(raw || serialize(el), raw ? 'кнопка Copy сайта' : 'разметка экрана'));
+    }
+    async function tlStep(text, how) {
+      if (tl.busy) return;
+      tl.busy = true;
+      try {
+        let docs = fences(text).filter((f) => RAW_SLOT.test(f));
+        if (!docs.length && RAW_SLOT.test(text)) docs = [text];
+        if (!docs.length) {
+          if (/(^|\n)\s*\**DONE\b/.test(text)) { tl.steps = 0; tlStop('DONE: модель закончила, итог в чате'); return; }
+          tl.steps = 0; tlSay(`в ответе (${how}) нет документа ТВП: модель ждёт тебя — ответь в чате, петля продолжит`); return;
+        }
+        const doc = docs[docs.length - 1], source = how;
+        tlSay(`шаг ${tl.steps + 1}: документ из ${how}, ${doc.length} симв., считаю…`);
+        const r = await request('tvp', doc, () => {});
+        if (!r.ok) { tlStop('💥 ' + r.error); return; }
+        const rep = fullReport(r.result, source, doc);
+        tl.last = rep; tl.steps++;
+        const hitLimit = tl.steps >= TL_MAX;
+        if (!tlPaste(rep, tl.send && !hitLimit)) { tlStop(); return; }
+        const total = (r.result.summary.match(/total: [^\n]*/) || [''])[0];
+        if (hitLimit) { tl.limit = true; tlSay(`${TL_MAX} шагов подряд: результат (${total}) в поле ввода, «дальше» отправит`); }
+        else tlSay(`шаг ${tl.steps}: ${total}${tl.send ? ', отправлено, жду ответ' : ', результат в поле ввода: отправь'}`);
+      } catch (e) { tlStop('💥 ' + e.message); } finally { tl.busy = false; }
+    }
+    function tlPanel(box) {
+      if (!box.firstChild) {
+        box.innerHTML = `<div><textarea class="goal" rows="2" style="width:100%;box-sizing:border-box" placeholder="цель (пусто — возьму текст из поля ввода чата)"></textarea></div>
+          <div><button class="st0" title="вставить стартовый промпт ТВП с целью и отправить">Начать</button> <button class="stop">стоп</button>
+          <button class="go" hidden>дальше</button> <label><input type="checkbox" class="snd"> отправлять сам</label>
+          <button class="pr" title="показать стартовый промпт">промпт</button></div><div class="s"></div><pre class="obs"></pre>`;
+        const $ = (c) => box.querySelector(c);
+        $('.goal').value = tl.goal; $('.goal').onchange = () => { tl.goal = $('.goal').value.trim(); saveTl(); };
+        $('.snd').checked = tl.send; $('.snd').onchange = () => { tl.send = $('.snd').checked; saveTl(); };
+        $('.st0').onclick = () => { tl.goal = $('.goal').value.trim(); saveTl(); tlStart(); };
+        $('.stop').onclick = () => tlStop('остановлена кнопкой');
+        $('.go').onclick = () => tlGoOn();
+        $('.pr').onclick = () => { $('.obs').textContent = TL_PROMPT(tl.goal || '…'); };
+      }
+      const $ = (c) => box.querySelector(c);
+      $('.go').hidden = !tl.limit;
+      $('.s').textContent = `${tl.on ? '● петля идёт' : '○ петля стоит'} · шагов подряд ${tl.steps}/${TL_MAX} · ${tl.status}`;
+      if (tl.last) $('.obs').textContent = cut(tl.last, 1500);
     }
 
     // ---------- наблюдение за страницей ----------
@@ -1185,6 +1397,7 @@
     }
     function scanOnce() {
       const cs = clusters();
+      lastClusters = cs; wantRender();
       if (cs.length !== lastCount) { L(`на странице документов ТВП: ${cs.length} (маркеров ${cs.reduce((a, c) => a + c.length, 0)})`); lastCount = cs.length; }
       for (const c of cs) {
         const root = rootOf(c, cs);
@@ -1207,18 +1420,32 @@
         }
       }
     }
-    let pending = null;
+    // Скан — только когда менялись <pre>/<table>/<code> (или в страницу добавили узел, где они есть):
+    // 700 мс тишины, но не дольше 5 с, если страница меняется без конца (таймер, анимация, «печатает…»).
+    let pending = null, firstPending = 0;
+    const TVP_SEL = 'pre,table,code';
+    const relevant = (m) => {
+      const t = m.target.nodeType === 1 ? m.target : m.target.parentElement;
+      if (!t || isOurs(t)) return false;
+      if (t.closest(TVP_SEL)) return true;
+      for (const n of m.addedNodes) if (n.nodeType === 1 && !isOurs(n) && (n.matches(TVP_SEL) || n.querySelector(TVP_SEL))) return true;
+      for (const n of m.removedNodes) if (n.nodeType === 1 && (n.matches(TVP_SEL) || n.querySelector(TVP_SEL) || n.classList.contains('tos-box'))) return true;
+      return false;
+    };
     new MutationObserver((muts) => {
-      if (muts.every((m) => isOurs(m.target.nodeType === 1 ? m.target : m.target.parentElement || document.body))) return;
-      // Ждём 700 мс тишины, но не дольше 2 с: на странице может что-то меняться без конца
-      // (таймер, анимация, «печатает…»), и тогда без этого поиск не запустился бы никогда.
+      if ((hx.session || tl.on) && !muts.every((m) => isOurs(m.target.nodeType === 1 ? m.target : m.target.parentElement || document.body))) { hxKick(); tlKick(); }
+      if (!muts.some(relevant)) return;
       clearTimeout(pending);
-      if (Date.now() - lastScan > 2000) scan(); else pending = setTimeout(scan, 700);
+      if (!firstPending) firstPending = Date.now();
+      if (Date.now() - firstPending > 5000) { firstPending = 0; pending = null; scan(); }
+      else pending = setTimeout(() => { firstPending = 0; pending = null; scan(); }, 700);
     }).observe(document.body, {childList: true, subtree: true, characterData: true});
     scan();
 
     function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
     // для тестов
+    if (window.__TAMPEROS_TEST__) window.__tamperos_k = {K, kStart, kCall, request};
+    if (window.__TAMPEROS_TEST__) window.__tamperos_tl = {tl, tlStart, tlStop, tlGoOn, TL_PROMPT, inputsText};
     if (window.__TAMPEROS_TEST__) window.__tamperos_hx = {state: () => ({hxLoop, hxBusy, hxStatus, hxLastObs, hx}), hxNew, hxStep, setLoop: (v) => { hxLoop = v; }};
     if (window.__TAMPEROS_TEST__) window.__tamperos = {serialize, clusters, rootOf, markers, diagText, pageText, streamText, showPanel, startRec, stopRec, CAPS, pick, renderWin, toggleWin, getWin: () => win, wstate: () => wstate};
   }

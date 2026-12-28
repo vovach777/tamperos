@@ -1,6 +1,6 @@
-// Сквозной тест без браузера: две «вкладки» jsdom (чат и машина) с общим поддельным хранилищем
-// Tampermonkey. На машине крутится настоящий machine.js, его Worker — настоящий worker.js в node
-// (см. node_worker_shim.cjs). На чате — настоящий tamperos.user.js в роли моста.
+// Сквозной тест без браузера: «вкладки» jsdom с поддельным хранилищем Tampermonkey. На каждой — настоящий
+// tamperos.user.js; его машина — настоящий worker.js в node worker_threads (см. node_worker_shim.cjs), который
+// скрипт поднимает сам прямо на странице (0.4.0: никакой вкладки машины).
 // Чего тест НЕ проверяет: реальный Tampermonkey (синхронизация хранилища между вкладками),
 // coi-serviceworker, IndexedDB браузера, CSP настоящих сайтов.
 const { JSDOM } = require('jsdom');
@@ -10,7 +10,7 @@ const here = __dirname, root = path.join(here, '..'), machineDir = root, docsDir
 const USER = fs.readFileSync(process.env.TAMPEROS_USER || path.join(root, 'tamperos.user.js'), 'utf8');
 
 // ---- поддельное хранилище Tampermonkey, общее для «вкладок» ----
-const store = new Map(); const listeners = new Map(); let lid = 0;
+const store = new Map(); const listeners = new Map(); let lid = 0; const openedTabs = [];
 function gmFor(tabName, win) {
   const clone = (v) => v === undefined ? undefined : JSON.parse(JSON.stringify(v));
   const fire = (k, o, n) => { for (const [, l] of listeners) if (l.key === k) setTimeout(() => l.cb(k, clone(o), clone(n), l.tab !== tabName), 0); };
@@ -20,7 +20,8 @@ function gmFor(tabName, win) {
     GM_deleteValue: (k) => { const o = store.get(k); store.delete(k); fire(k, o, undefined); },
     GM_addValueChangeListener: (k, cb) => { const id = ++lid; listeners.set(id, { key: k, cb, tab: tabName }); return id; },
     GM_removeValueChangeListener: (id) => listeners.delete(id),
-    GM_openInTab: (u) => console.log(`[${tabName}] GM_openInTab ${u}`),
+    GM_getResourceText: (n) => fs.readFileSync(path.join(machineDir, { worker: 'worker.js', runner: 'runner_tamperos.py' }[n]), 'utf8'),
+    GM_getResourceURL: () => null,                   // hxbrowser.zip воркер возьмёт сам (fetch в node_worker_shim)
     GM_registerMenuCommand: () => {},
     GM_setClipboard: (t) => { if (win && win.__clipSink) win.__clipSink(t); },
     GM_listValues: () => [...store.keys()],
@@ -46,6 +47,18 @@ function tab(name, url, html) {
   // jsdom не ставит event.source у window.postMessage (в браузере source === window): чиним только в тесте.
   w.postMessage = (data, origin) => setTimeout(() => w.dispatchEvent(new w.MessageEvent('message', { data, origin: w.location.origin, source: w })), 0);
   w.alert = (s) => console.log(`[${name}] alert: ${s}`); w.prompt = () => null;
+  w.URL.createObjectURL = () => 'blob:tamperos-test'; w.URL.revokeObjectURL = () => {};
+  w.__workers = 0;
+  w.Worker = class {
+    constructor() {
+      w.__workers++;
+      this.w = new NodeWorker(path.join(here, 'node_worker_shim.cjs'), { workerData: { machineDir } });
+      this.w.on('message', (d) => this.onmessage && this.onmessage({ data: d }));
+      this.w.on('error', (e) => this.onerror && this.onerror(e));
+    }
+    postMessage(m, t) { this.w.postMessage(m, t); }
+    terminate() { this.w.terminate(); }
+  };
   return w;
 }
 
@@ -100,12 +113,77 @@ async function hxChat(ok) {
   console.log(seenByModel.slice(1, 4).map((x) => '  → ' + JSON.stringify(x)).join('\n'));
   const c2 = /DONE/.test(st) && seenByModel.length === 2 && /x = 42/.test(seenByModel[1]);
   console.log((c2 ? 'OK   ' : 'FAIL ') + 'hx петля: ответ из потока (экран портит >>>), шаг 1 выполнен, наблюдение отправлено, шаг 2 видит x, check.py → DONE');
-  const files = M_DOC.getElementById('files').textContent;
+  const files = JSON.stringify((await X.__tamperos_k.kCall({ k: 'ls' })).files);
   const c3 = /hx\/workspaces\/demo1\/res\.txt/.test(files);
-  console.log((c3 ? 'OK   ' : 'FAIL ') + 'hx: res.txt в /home/hx/workspaces/demo1 машины');
+  console.log((c3 ? 'OK   ' : 'FAIL ') + 'hx: res.txt в /home/hx/workspaces/demo1 машины этой страницы');
   return ok && c1 && c2 && c3;
 }
-let M_DOC = null;
+
+// ТВП-петля (0.4.0): «Начать» → стартовый промпт ТВП с целью уходит в чат → ответ потоком с документом →
+// прогон на машине → «копировать всё» уходит модели → ответ DONE → петля стоит.
+async function tvpLoop(ok) {
+  const X = tab('tlchat', 'https://tlchat.example/chat', '<!doctype html><body><div class="msgs"></div><form><textarea id="in"></textarea><button type="submit" aria-label="Send">→</button></form></body>');
+  X.__TAMPEROS_TEST__ = true; X.TextDecoder = TextDecoder;
+  const replies = [
+    'Проверяю: машина считает. Гипотеза: 2**10 = 1024.\n```tvp\n!init: TIMEOUT=5\n!def two()\n    return 1 + 1\n!table: demo\n| что | слот |\n|---|---|\n| степень | `!two() ** 10` |\n| проверка | `!?prep__demo__1 == 1024` |\n```\n',
+    'DONE\n- 2**10 = 1024, проверено слотом.',
+  ];
+  let turn = 0; const seenByModel = [];
+  X.fetch = async () => {
+    const text = replies[Math.min(turn, replies.length - 1)]; turn++;
+    const enc = new TextEncoder();
+    const body = new ReadableStream({ async start(ctl) {
+      for (let i = 0; i < text.length; i += 20) { ctl.enqueue(enc.encode('data: ' + JSON.stringify({ choices: [{ delta: { content: text.slice(i, i + 20) } }] }) + '\n\n')); await new Promise((r) => setTimeout(r, 3)); }
+      ctl.enqueue(enc.encode('data: [DONE]\n\n')); ctl.close();
+    } });
+    return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  };
+  runUserscript(X, USER);
+  const form = X.document.querySelector('form'), ta = X.document.getElementById('in');
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const t = ta.value; ta.value = ''; seenByModel.push(t);
+    const u = X.document.createElement('div'); u.className = 'msg msg-user'; u.textContent = t; X.document.querySelector('.msgs').appendChild(u);
+    const res = await X.fetch('/api/chat', { method: 'POST' }); const rd = res.body.getReader(); let all = '';
+    for (;;) { const { done, value } = await rd.read(); if (done) break; all += new TextDecoder().decode(value); }
+    const a = X.document.createElement('div'); a.className = 'msg msg-assistant'; a.textContent = all; X.document.querySelector('.msgs').appendChild(a);
+  });
+  const L = X.__tamperos_tl;
+  const inp = L.inputsText().join('\n');
+  const c0 = /поле ввода: textarea\[id="in"\]/.test(inp) && /кнопка «отправить»: button\[type="submit"\]\[aria-label="Send"\]/.test(inp);
+  console.log((c0 ? 'OK   ' : 'FAIL ') + 'поиск поля ввода и кнопки «отправить»:\n' + inp);
+  X.__tamperos.toggleWin();
+  const w = X.__tamperos.getWin();
+  const c1 = X.__tamperos.wstate().tab === 'loop' && /^v0\.4\./.test(w.shadowRoot.querySelector('.v').textContent || 'v?') || w.shadowRoot.querySelector('.v').textContent === 'v?';
+  const lp = w.shadowRoot.querySelector('.loop');
+  lp.querySelector('.goal').value = 'Посчитай 2**10 и проверь';
+  lp.querySelector('.st0').click();
+  let st = '';
+  for (let i = 0; i < 120 && !/DONE/.test(st); i++) { await new Promise((r) => setTimeout(r, 500)); st = L.tl.status; }
+  console.log('ТВП-петля: ' + st + ' · модель получила сообщений: ' + seenByModel.length);
+  const c2 = seenByModel.length === 2 && /^Ты подключена к реальной машине/.test(seenByModel[0]) && /ЦЕЛЬ: Посчитай 2\*\*10 и проверь$/.test(seenByModel[0]);
+  console.log((c2 ? 'OK   ' : 'FAIL ') + '«Начать»: стартовый промпт ТВП с целью отправлен в чат, вкладка «ТВП-петля» по умолчанию');
+  const c3 = /📊 total: 2\/2/.test(seenByModel[1] || '') && /— слоты —/.test(seenByModel[1]) && /— что мост отправил —/.test(seenByModel[1]) && /источник: поток #/.test(seenByModel[1]);
+  console.log((c3 ? 'OK   ' : 'FAIL ') + 'шаг: документ из потока → машина → «копировать всё» отправлен модели:\n' + (seenByModel[1] || '').split('\n').slice(0, 4).map((x) => '    ' + x).join('\n'));
+  const c4 = /DONE/.test(st) && !L.tl.on;
+  console.log((c4 ? 'OK   ' : 'FAIL ') + 'DONE модели останавливает петлю');
+  return ok && c0 && c1 && c2 && c3 && c4;
+}
+// Машина поднимается только по первому запросу: страница, где ничего не прогоняли, Pyodide не грузит.
+async function lazyKernel(ok) {
+  const P = tab('quiet', 'https://quiet.example/', '<!doctype html><body><p>обычный сайт</p><pre><code>!table: t\n| 1 | `!?1 == 1` |</code></pre></body>');
+  P.__TAMPEROS_TEST__ = true;
+  runUserscript(P, USER);
+  await new Promise((r) => setTimeout(r, 2500));
+  const c1 = P.__workers === 0 && runBoxes(P.document).length === 1;
+  console.log((c1 ? 'OK   ' : 'FAIL ') + `страница с документом, но без прогона: воркеров ${P.__workers} (машина не грузится зря), кнопка ▶ стоит`);
+  runBoxes(P.document)[0].shadowRoot.querySelector('.go').click();
+  let st = '';
+  for (let i = 0; i < 80 && !/total/.test(st); i++) { await new Promise((r) => setTimeout(r, 500)); st = runBoxes(P.document)[0].shadowRoot.querySelector('.sum').textContent; }
+  const c2 = /total: 1\/1/.test(st) && P.__workers === 1;
+  console.log((c2 ? 'OK   ' : 'FAIL ') + `▶ поднял машину на этой же странице (воркеров ${P.__workers}): ${st.split('\n').find((l) => /total/.test(l))}`);
+  return ok && c1 && c2;
+}
 
 // Сайт, который теряет куски потока при показе (как oxalpha): ответ приходит SSE-потоком через fetch,
 // фронт рисует его в <pre>, но выбрасывает каждый 7-й кусок. Мост должен взять документ из перехвата.
@@ -195,21 +273,6 @@ async function lossySite(ok) {
 }
 
 (async () => {
-  // ---- вкладка-машина ----
-  const mHtml = fs.readFileSync(path.join(machineDir, 'index.html'), 'utf8').replace(/<script src="[^"]+"><\/script>/g, '');
-  const M = tab('machine', 'https://vovach777.github.io/tamperos/', mHtml);
-  M.Worker = class {
-    constructor() {
-      this.w = new NodeWorker(path.join(here, 'node_worker_shim.cjs'), { workerData: { machineDir } });
-      this.w.on('message', (d) => this.onmessage && this.onmessage({ data: d }));
-      this.w.on('error', (e) => this.onerror && this.onerror(e));
-    }
-    postMessage(m, t) { this.w.postMessage(m, t); }
-    terminate() { this.w.terminate(); }
-  };
-  M.eval(fs.readFileSync(path.join(machineDir, 'machine.js'), 'utf8'));
-  M_DOC = M.document;
-  runUserscript(M, USER);                            // хост (в песочнице, как в Tampermonkey)
   // ---- вкладка-чат ----
   const docP6 = fs.readFileSync(path.join(docsDir, 'p6_init_var.md'), 'utf8');
   const chat = `<!doctype html><body><main class="thread">
@@ -247,9 +310,6 @@ async function lossySite(ok) {
     <div class="msg bot"><div class="md"><p>А это блоком кода:</p><div class="cb"><div class="cbh">tvp <button class="cp">Copy</button></div><pre><code class="language-tvp">${docP6.replace(/&/g, '&amp;').replace(/</g, '&lt;')}</code></pre></div></div></div>
   </main></body>`;
   store.set('tos.auto', { 'chat.example': true });
-  // ждём пульс машины
-  for (let i = 0; i < 120 && !(store.get('tos.hb') && store.get('tos.hb').state === 'ready'); i++) await new Promise((r) => setTimeout(r, 500));
-  console.log('пульс машины:', JSON.stringify(store.get('tos.hb')), '| страница:', M.document.getElementById('state').textContent, '|', M.document.getElementById('host').textContent);
   const C = tab('chat', 'https://chat.example/c/1', chat);
   C.__TAMPEROS_TEST__ = true;
   // кнопка Copy сайта у блока кода кладёт текст кода в буфер, как на настоящих чатах
@@ -263,7 +323,7 @@ async function lossySite(ok) {
   console.log("--- 2-й корень ---\n" + t.serialize(t.rootOf(cs[1], cs)) + "\n---", t.rootOf(cs[1], cs).tagName);
   console.log('--- текст, который мост собрал из отрендеренного ответа ---\n' + rootText + '\n---');
   let ok = true;
-  for (let i = 0; i < 80; i++) {
+  for (let i = 0; i < 160; i++) {
     await new Promise((r) => setTimeout(r, 500));
     const sums = runBoxes(C.document).map((b) => b.shadowRoot.querySelector('.sum').textContent);
     if (sums.length === 2 && sums.every((s) => /total/.test(s))) {
@@ -273,8 +333,8 @@ async function lossySite(ok) {
       console.log(det.split('\n').slice(0, 3).join('\n') + '\n…');
       // --- диагностика, анализ страницы, сохранение в /home, запись изменений ---
       const diag = t.diagText();
-      const c1 = /ответ получен/.test(diag) && /пришёл tos\.res\..*phase=done/.test(diag);
-      console.log((c1 ? 'OK   ' : 'FAIL ') + 'диагностика видит ack и done'); ok = ok && c1;
+      const c1 = /машина на этой странице: готова/.test(diag) && /поле ввода: /.test(diag) && /ТВП-петля: выкл/.test(diag) && !/tos\.(lock|hb|req|res)/.test(diag);
+      console.log((c1 ? 'OK   ' : 'FAIL ') + 'диагностика: машина этой страницы готова, поле ввода, петля; следов канала между вкладками нет'); ok = ok && c1;
       const page = await t.pageText();
       const c2 = /документ 2:/.test(page) && /отправка == Copy: да/.test(page) && /область чата:/.test(page);
       console.log((c2 ? 'OK   ' : 'FAIL ') + 'анализ страницы: 2 документа, отправка совпала с кнопкой Copy сайта, дерево чата'); ok = ok && c2;
@@ -284,7 +344,7 @@ async function lossySite(ok) {
       for (let k = 0; k < 40 && !/сохранено/.test(panel.shadowRoot.querySelector('.st').textContent); k++) await new Promise((r) => setTimeout(r, 250));
       const savedMsg = panel.shadowRoot.querySelector('.st').textContent;
       await new Promise((r) => setTimeout(r, 1500));
-      const files = M.document.getElementById('files').textContent;
+      const files = JSON.stringify((await C.__tamperos_k.kCall({ k: 'ls' })).files);
       const c3 = /сохранено: \/home\/tamperos-diag\//.test(savedMsg) && /tamperos-diag\//.test(files);
       console.log((c3 ? 'OK   ' : 'FAIL ') + 'сохранение в /home машины: ' + savedMsg); ok = ok && c3;
       // ответ «дописывается кусками»: два блока под одним сообщением + кнопка «Продолжить»
@@ -303,10 +363,12 @@ async function lossySite(ok) {
       console.log((c4 ? 'OK   ' : 'FAIL ') + 'запись изменений: поток, 2 блока, кнопка «Продолжить»'); ok = ok && c4;
       ok = (await lossySite(ok));
       ok = (await hxChat(ok));
+      ok = (await tvpLoop(ok));
+      ok = (await lazyKernel(ok));
       console.log(ok ? 'E2E OK' : 'E2E FAIL');
       process.exit(ok ? 0 : 1);
     }
   }
-  console.log('E2E FAIL: нет результата; журнал машины:\n' + M.document.getElementById('log').textContent);
+  console.log('E2E FAIL: нет результата; журнал:\n' + C.__tamperos.diagText());
   process.exit(1);
 })();
