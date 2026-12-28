@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ТамперОС
 // @namespace    tamperos
-// @version      0.4.4
+// @version      0.4.5
 // @description  Харнесс в браузере: своя машина (Pyodide) прямо на странице чата; находит ТВП в ответах, гоняет и петлёй отдаёт результат модели.
 // @match        *://*/*
 // @noframes
@@ -1523,6 +1523,24 @@ os.listdir('.')</textarea><button class="run">выполнить Python</button>
       tlSay(tl.send ? 'стартовый промпт отправлен, жду ответ модели' : 'стартовый промпт в поле ввода: отправь его');
     }
     function tlStop(why) { tl.on = false; tl.ask = false; clearTimeout(tl.timer); tl.timer = null; tlSay(why || 'остановлена'); sStatus(why || 'остановлена'); }
+    // «взять последний ответ»: выполнить последний ответ модели прямо сейчас (новейший законченный поток,
+    // иначе кнопка Copy или экран) — подхватить петлю без нового старта, например после F5. Сессия — та же:
+    // текущая, а после F5 последняя сессия этого сайта.
+    async function tlTakeLast() {
+      if (tl.busy) return;
+      if (!sess) { const all = (await sAll()).sort((a, b) => (a.started < b.started ? 1 : -1)); if (all[0]) { sess = all[0]; tl.goal = sess.goal || tl.goal; } }
+      tl.on = true; tl.limit = tl.ask = false; tl.steps = 0;
+      const done = CAPS.filter((c) => c.done && (c.status || 200) < 400 && (c.text || '').trim());
+      const c = done[done.length - 1];
+      if (c) { tl.lastCap = c.id; tl.sentAt = Date.now(); sLog('note', {text: 'петля подхвачена с последнего ответа (поток #' + c.id + ')'}); return tlStep(c.text, `поток #${c.id}`); }
+      const el = lastOfSel(SELX.assistant);
+      if (!el) return tlSay('не нашёл ответа модели на странице: «сайт» → «сообщения модели»');
+      tl.lastCap = CAPS.length ? CAPS[CAPS.length - 1].id : 0; tl.sentAt = Date.now();
+      const raw = await viaCopy(copyBtnFor(el));
+      sLog('note', {text: 'петля подхвачена с последнего ответа на экране'});
+      tl.stepped = hhash(el.textContent || '');
+      return tlStep(raw || serialize(el), raw ? 'кнопка Copy сайта' : 'разметка экрана');
+    }
     function tlGoOn() {
       const el = inputBox(); if (!el) return tlSay('нет поля ввода');
       tl.limit = false; tl.steps = 0; tl.on = true;
@@ -1544,6 +1562,12 @@ os.listdir('.')</textarea><button class="run">выполнить Python</button>
       tl.timer = setTimeout(() => { tl.timer = null; try { tlTick(); } catch (e) { L('ТВП-петля: ' + e); } }, ms == null ? 1500 : ms);
     }
     function tlTick() {
+      if (tl.on && tl.limit && !tl.busy && CAPS.some((c) => c.t0 > tl.pausedAt)) {
+        // на паузе по лимиту ты отправил результат сам (кнопкой сайта или Enter) — это то же, что «дальше»
+        tl.limit = false; tl.steps = 0; tl.sentAt = tl.pausedAt;
+        sLog('note', {text: 'результат отправлен вручную на паузе по лимиту — петля продолжает'});
+        tlSay('ты отправил результат сам — петля продолжает');
+      }
       if (!tl.on || tl.busy || tl.limit || tl.ask) return;
       const cs = tlStreams();
       const live = cs.find((c) => !c.done);
@@ -1604,7 +1628,7 @@ os.listdir('.')</textarea><button class="run">выполнить Python</button>
         if (!tlPaste(rep, tl.send && !hitLimit)) { tlStop('не нашлось поле ввода, чтобы отдать результат'); return; }
         const total = (r.result.summary.match(/total: [^\n]*/) || [''])[0];
         sLog('run', {doc, report: rep, total, sent: tl.send && !hitLimit});
-        if (hitLimit) { tl.limit = true; tlSay(`${TL_MAX} шагов подряд: результат (${total}) в поле ввода, «дальше» отправит`); }
+        if (hitLimit) { tl.limit = true; tl.pausedAt = Date.now(); tlSay(`${TL_MAX} шагов подряд: результат (${total}) в поле ввода, «дальше» отправит`); }
         else tlSay(`шаг ${tl.steps}: ${total}${tl.send ? ', отправлено, жду ответ' : ', результат в поле ввода: отправь'}`);
       } catch (e) { tlStop('💥 ' + e.message); } finally { tl.busy = false; }
     }
@@ -1612,7 +1636,7 @@ os.listdir('.')</textarea><button class="run">выполнить Python</button>
       if (!box.firstChild) {
         box.innerHTML = `<div><textarea class="goal" rows="2" style="width:100%;box-sizing:border-box" placeholder="цель (пусто — возьму текст из поля ввода чата)"></textarea></div>
           <div><button class="st0" title="вставить стартовый промпт ТВП с целью и отправить">Начать</button> <button class="stop">стоп</button>
-          <button class="go" hidden>дальше</button> <button class="fin" hidden>закончить</button> <button class="rem" hidden>напомнить формат</button> <label><input type="checkbox" class="snd"> отправлять сам</label>
+          <button class="go" hidden>дальше</button> <button class="tk" title="выполнить последний ответ модели сейчас и продолжить петлю (например после F5)">взять последний ответ</button> <button class="fin" hidden>закончить</button> <button class="rem" hidden>напомнить формат</button> <label><input type="checkbox" class="snd"> отправлять сам</label>
           <button class="pr" title="показать стартовый промпт">промпт</button></div><div class="s"></div><pre class="obs"></pre>`;
         const $ = (c) => box.querySelector(c);
         $('.goal').value = tl.goal; $('.goal').onchange = () => { tl.goal = $('.goal').value.trim(); saveTl(); };
@@ -1620,6 +1644,7 @@ os.listdir('.')</textarea><button class="run">выполнить Python</button>
         $('.st0').onclick = () => { tl.goal = $('.goal').value.trim(); saveTl(); tlStart(); };
         $('.stop').onclick = () => tlStop('остановлена кнопкой');
         $('.go').onclick = () => tlGoOn();
+        $('.tk').onclick = () => { tl.goal = $('.goal').value.trim() || tl.goal; tlTakeLast(); };
         $('.fin').onclick = () => { tl.ask = false; tlStop('закончено тобой: модель подвела итог'); };
         $('.rem').onclick = () => { tl.ask = false; if (tlPaste(TL_REMIND, true)) { tlSay('напоминание формата отправлено, жду ответ'); sLog('sent', {what: 'напоминание формата (по кнопке)', text: TL_REMIND}); } };
         $('.pr').onclick = () => { $('.obs').textContent = TL_PROMPT(tl.goal || '…'); };
@@ -1689,7 +1714,7 @@ os.listdir('.')</textarea><button class="run">выполнить Python</button>
     // для тестов
     if (window.__TAMPEROS_TEST__) window.__tamperos_k = {K, kStart, kCall, request};
     if (window.__TAMPEROS_TEST__) window.__tamperos_s = {sAll, sMd, getSess: () => sess};
-    if (window.__TAMPEROS_TEST__) window.__tamperos_tl = {tl, tlStart, tlStop, tlGoOn, TL_PROMPT, inputsText, sel, selSrc, inputBox, sendBtn};
+    if (window.__TAMPEROS_TEST__) window.__tamperos_tl = {tl, tlTakeLast, tlStart, tlStop, tlGoOn, TL_PROMPT, inputsText, sel, selSrc, inputBox, sendBtn};
     if (window.__TAMPEROS_TEST__) window.__tamperos_hx = {state: () => ({hxLoop, hxBusy, hxStatus, hxLastObs, hx}), hxNew, hxStep, setLoop: (v) => { hxLoop = v; }};
     if (window.__TAMPEROS_TEST__) window.__tamperos = {serialize, clusters, rootOf, markers, diagText, pageText, streamText, showPanel, startRec, stopRec, CAPS, pick, renderWin, toggleWin, getWin: () => win, wstate: () => wstate};
   }

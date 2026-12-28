@@ -187,6 +187,65 @@ async function tvpLoop(ok) {
 
 // ТВП-петля (0.4.0): «Начать» → стартовый промпт ТВП с целью уходит в чат → ответ потоком с документом →
 // прогон на машине → «копировать всё» уходит модели → ответ DONE → петля стоит.
+// ТВП-петля (0.4.0): «Начать» → стартовый промпт ТВП с целью уходит в чат → ответ потоком с документом →
+// прогон на машине → «копировать всё» уходит модели → ответ DONE → петля стоит.
+async function tvpLimit(ok) {
+  const X = tab('tllim', 'https://tllim.example/chat', '<!doctype html><body><div class="msgs"></div><form><textarea id="in"></textarea><button type="submit" aria-label="Send">→</button></form></body>');
+  X.__TAMPEROS_TEST__ = true; X.TextDecoder = TextDecoder;
+  const replies = ['Проверяю.\n```tvp\n!table: a\n| 1 | `!?1 + 1 == 2` |\n```', 'DONE\n- готово'];
+  let turn = 0; const seenByModel = [];
+  X.fetch = async () => {
+    const text = replies[Math.min(turn, replies.length - 1)]; turn++;
+    const enc = new TextEncoder();
+    const body = new ReadableStream({ async start(ctl) {
+      for (let i = 0; i < text.length; i += 20) { ctl.enqueue(enc.encode('data: ' + JSON.stringify({ choices: [{ delta: { content: text.slice(i, i + 20) } }] }) + '\n\n')); await new Promise((r) => setTimeout(r, 3)); }
+      ctl.enqueue(enc.encode('data: [DONE]\n\n')); ctl.close();
+    } });
+    return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  };
+  runUserscript(X, USER);
+  const form = X.document.querySelector('form'), ta = X.document.getElementById('in');
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const t = ta.value; ta.value = ''; seenByModel.push(t);
+    const u = X.document.createElement('div'); u.className = 'msg msg-user'; u.textContent = t; X.document.querySelector('.msgs').appendChild(u);
+    const res = await X.fetch('/api/chat', { method: 'POST' }); const rd = res.body.getReader(); let all = '';
+    for (;;) { const { done, value } = await rd.read(); if (done) break; all += new TextDecoder().decode(value); }
+    const a = X.document.createElement('div'); a.className = 'msg msg-assistant'; a.textContent = all; X.document.querySelector('.msgs').appendChild(a);
+  });
+  const L = X.__tamperos_tl;
+  X.__tamperos.toggleWin();
+  const w = X.__tamperos.getWin();
+  w.shadowRoot.querySelector('.tabs button[data-t="loop"]').click();
+  const lp = w.shadowRoot.querySelector('.loop');
+  lp.querySelector('.goal').value = 'лимит';
+  lp.querySelector('.st0').click();
+  L.tl.steps = 14;                                          // следующий шаг — 15-й: пауза по лимиту
+  let st = '';
+  for (let i = 0; i < 60 && !L.tl.limit; i++) { await new Promise((r) => setTimeout(r, 300)); }
+  const c1 = L.tl.limit && seenByModel.length === 1 && /📊 total: 1\/1/.test(ta.value);
+  console.log((c1 ? 'OK   ' : 'FAIL ') + 'пауза по лимиту: результат лежит в поле ввода, модели не ушёл');
+  X.document.querySelector('button[type=submit]').click();   // человек отправляет его сам, кнопкой сайта
+  for (let i = 0; i < 60 && !/DONE/.test(st); i++) { await new Promise((r) => setTimeout(r, 300)); st = L.tl.status; }
+  const c2 = /DONE/.test(st) && seenByModel.length === 2 && !L.tl.limit;
+  console.log((c2 ? 'OK   ' : 'FAIL ') + 'ручная отправка на паузе = «дальше»: петля продолжила и дошла до DONE');
+  // «взять последний ответ» после F5: потоков нет, ответ модели на экране
+  const R = tab('tllim-f5', 'https://tllim.example/chat', '<!doctype html><body><div class="msgs"><div class="msg msg-assistant"><pre><code>!table: b\n| 1 | `!?2 * 2 == 4` |</code></pre></div></div><form><textarea id="in2"></textarea><button type="submit" aria-label="Send">→</button></form></body>');
+  R.__TAMPEROS_TEST__ = true; R.TextDecoder = TextDecoder;
+  const sent2 = []; R.document.querySelector('form').addEventListener('submit', (e) => { e.preventDefault(); sent2.push(R.document.getElementById('in2').value); });
+  runUserscript(R, USER);
+  const RL = R.__tamperos_tl;
+  await RL.tlTakeLast();
+  for (let i = 0; i < 80 && !sent2.length; i++) await new Promise((r) => setTimeout(r, 300));
+  const rs = (await R.__tamperos_s.sAll()).find((x) => x.goal === 'лимит');
+  const c3 = /📊 total: 1\/1/.test(sent2[0] || '') && rs && rs.events.some((e) => /подхвачена/.test(e.text || ''));
+  console.log((c3 ? 'OK   ' : 'FAIL ') + '«взять последний ответ» после F5: ответ с экрана прогнан, результат отправлен, записано в ту же сессию');
+  return ok && c1 && c2 && c3;
+}
+// Машина поднимается только по первому запросу: страница, где ничего не прогоняли, Pyodide не грузит.
+
+// ТВП-петля (0.4.0): «Начать» → стартовый промпт ТВП с целью уходит в чат → ответ потоком с документом →
+// прогон на машине → «копировать всё» уходит модели → ответ DONE → петля стоит.
 async function tvpFinal(ok) {
   const X = tab('tlfin', 'https://tlfin.example/chat', '<!doctype html><body><div class="msgs"></div><form><textarea id="in"></textarea><button type="submit" aria-label="Send">→</button></form></body>');
   X.__TAMPEROS_TEST__ = true; X.TextDecoder = TextDecoder;
@@ -476,6 +535,7 @@ async function lossySite(ok) {
       ok = (await hxChat(ok));
       ok = (await tvpLoop(ok));
       ok = (await tvpFinal(ok));
+      ok = (await tvpLimit(ok));
       ok = (await lazyKernel(ok));
       ok = (await siteSelectors(ok));
       ok = (await winGeom(ok));
