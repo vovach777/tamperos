@@ -49,6 +49,64 @@ function tab(name, url, html) {
   return w;
 }
 
+// Чат с моделью «по сценарию» и харнесс hx в петле: New → стартовый текст в поле → отправка → ответ потоком →
+// машина выполняет шаг по контракту v3 → наблюдение уходит в чат (send) → следующий ответ → DONE.
+async function hxChat(ok) {
+  const X = tab('hxchat', 'https://hxchat.example/chat', '<!doctype html><body><div class="msgs"></div><form><textarea id="in"></textarea><button type="submit" aria-label="Send">→</button></form></body>');
+  X.__TAMPEROS_TEST__ = true; X.TextDecoder = TextDecoder;
+  const replies = [
+    'STEP 1\n<<<RUN\nx = 6*7\nprint("x =", x)\n>>>\n',
+    '<<<RUN\nopen("res.txt","w").write(str(x))\nprint("записал", x)\n>>>\n<<<WRITE path=check.py\nassert open("res.txt").read().strip() == "42"\nprint("CHECK: 1/1")\n>>>\nDONE\nЗаписал 42 в res.txt, проверено check.py.',
+  ];
+  let turn = 0; const seenByModel = [];
+  X.fetch = async () => {
+    const text = replies[Math.min(turn, replies.length - 1)]; turn++;
+    const enc = new TextEncoder();
+    const body = new ReadableStream({ async start(ctl) {
+      for (let i = 0; i < text.length; i += 20) { ctl.enqueue(enc.encode('data: ' + JSON.stringify({ choices: [{ delta: { content: text.slice(i, i + 20) } }] }) + '\n\n')); await new Promise((r) => setTimeout(r, 3)); }
+      ctl.enqueue(enc.encode('data: [DONE]\n\n')); ctl.close();
+    } });
+    return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  };
+  runUserscript(X, USER);
+  // «фронт»: по нажатию Send — сообщение человека в ленту, запрос к /api/chat, ответ рисуется (как markdown, неточно)
+  const form = X.document.querySelector('form'), ta = X.document.getElementById('in');
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const t = ta.value; ta.value = ''; seenByModel.push(t);
+    const u = X.document.createElement('div'); u.className = 'msg msg-user'; u.textContent = t; X.document.querySelector('.msgs').appendChild(u);
+    const res = await X.fetch('/api/chat', { method: 'POST' }); const rd = res.body.getReader(); let all = '';
+    for (;;) { const { done, value } = await rd.read(); if (done) break; all += new TextDecoder().decode(value); }
+    const a = X.document.createElement('div'); a.className = 'msg msg-assistant'; a.textContent = all.replace(/>>>/g, '»»»'); X.document.querySelector('.msgs').appendChild(a);
+  });
+  // кнопка submit в jsdom сама шлёт submit формы
+  const th = X.__tamperos_hx;
+  X.__tamperos.toggleWin();
+  const w = X.__tamperos.getWin(); w.shadowRoot.querySelector('.tabs button[data-t="hx"]').click();
+  await new Promise((r) => setTimeout(r, 1200));
+  const hp = w.shadowRoot.querySelector('.hx');
+  hp.querySelector('.ses').value = 'demo1'; hp.querySelector('.ses').dispatchEvent(new X.Event('change'));
+  hp.querySelector('.snd').checked = true; hp.querySelector('.snd').dispatchEvent(new X.Event('change'));
+  ta.value = 'Посчитай 6*7 и положи в res.txt';
+  hp.querySelector('.new').click();
+  for (let i = 0; i < 60 && !/^\[HARNESS RESUME PACK\]/.test(ta.value); i++) await new Promise((r) => setTimeout(r, 250));
+  const c1 = /^\[HARNESS RESUME PACK\] demo1/.test(ta.value) && /ЗАДАЧА 1:\nПосчитай 6\*7/.test(ta.value);
+  console.log((c1 ? 'OK   ' : 'FAIL ') + 'hx New: стартовый текст (контракт v3 + цель из поля ввода) вставлен в поле, ' + ta.value.length + ' симв.');
+  hp.querySelector('.lp').checked = true; hp.querySelector('.lp').dispatchEvent(new X.Event('change'));
+  X.document.querySelector('button[type=submit]').click();           // человек отправляет стартовый текст сам
+  let st = '';
+  for (let i = 0; i < 120 && !/DONE/.test(st); i++) { await new Promise((r) => setTimeout(r, 500)); st = th.state().hxStatus; }
+  console.log('hx: ' + st + ' · модель получила сообщений: ' + seenByModel.length);
+  console.log(seenByModel.slice(1, 4).map((x) => '  → ' + JSON.stringify(x)).join('\n'));
+  const c2 = /DONE/.test(st) && seenByModel.length === 2 && /x = 42/.test(seenByModel[1]);
+  console.log((c2 ? 'OK   ' : 'FAIL ') + 'hx петля: ответ из потока (экран портит >>>), шаг 1 выполнен, наблюдение отправлено, шаг 2 видит x, check.py → DONE');
+  const files = M_DOC.getElementById('files').textContent;
+  const c3 = /hx\/workspaces\/demo1\/res\.txt/.test(files);
+  console.log((c3 ? 'OK   ' : 'FAIL ') + 'hx: res.txt в /home/hx/workspaces/demo1 машины');
+  return ok && c1 && c2 && c3;
+}
+let M_DOC = null;
+
 // Сайт, который теряет куски потока при показе (как oxalpha): ответ приходит SSE-потоком через fetch,
 // фронт рисует его в <pre>, но выбрасывает каждый 7-й кусок. Мост должен взять документ из перехвата.
 async function lossySite(ok) {
@@ -150,6 +208,7 @@ async function lossySite(ok) {
     terminate() { this.w.terminate(); }
   };
   M.eval(fs.readFileSync(path.join(machineDir, 'machine.js'), 'utf8'));
+  M_DOC = M.document;
   runUserscript(M, USER);                            // хост (в песочнице, как в Tampermonkey)
   // ---- вкладка-чат ----
   const docP6 = fs.readFileSync(path.join(docsDir, 'p6_init_var.md'), 'utf8');
@@ -243,6 +302,7 @@ async function lossySite(ok) {
       const c4 = /div\.msg\.bot/.test(rep) && /блоков под общим предком, куда шли изменения: 2/.test(rep) && /«Продолжить»/.test(rep);
       console.log((c4 ? 'OK   ' : 'FAIL ') + 'запись изменений: поток, 2 блока, кнопка «Продолжить»'); ok = ok && c4;
       ok = (await lossySite(ok));
+      ok = (await hxChat(ok));
       console.log(ok ? 'E2E OK' : 'E2E FAIL');
       process.exit(ok ? 0 : 1);
     }

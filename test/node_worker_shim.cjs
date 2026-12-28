@@ -13,8 +13,8 @@ globalThis.importScripts = () => {
 const realFetch = globalThis.fetch;
 globalThis.fetch = async (u, o) => {
   if (/^https?:/.test(u)) return realFetch(u, o);
-  const txt = fs.readFileSync(path.join(workerData.machineDir, u), 'utf8');
-  return { text: async () => txt };
+  const buf = fs.readFileSync(path.join(workerData.machineDir, u));
+  return { text: async () => buf.toString('utf8'), arrayBuffer: async () => buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) };
 };
 globalThis.postMessage = (m, t) => parentPort.postMessage(m, t);
 parentPort.on('message', (d) => self.onmessage({ data: d }));

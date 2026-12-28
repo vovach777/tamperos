@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ТамперОС
 // @namespace    tamperos
-// @version      0.2.0
+// @version      0.3.0
 // @description  Харнесс в браузере: находит ТВП-таблицы в ответах любого чата и гоняет их на машине ТамперОС (Pyodide в отдельной вкладке).
 // @match        *://*/*
 // @noframes
@@ -266,7 +266,7 @@
       seen.add(req.id);
       L(`запрос ${req.id} с ${req.from}: ${req.kind}, ${String(req.doc || '').length} симв., попытка ${req.try}; ack → страница`);
       GM_setValue('tos.res.' + req.id, {phase: 'ack', host: hostId, t: Date.now()});
-      toPage({tos: 'req', id: req.id, kind: req.kind, doc: req.doc, from: req.from, path: req.path});
+      toPage({tos: 'req', id: req.id, kind: req.kind, doc: req.doc, from: req.from, path: req.path, hx: req.hx});
     });
 
     function sendRes(id, obj) {
@@ -917,8 +917,8 @@
         .it pre{white-space:pre-wrap;margin:2px 0;max-height:12em;overflow:auto;opacity:.85}
         .muted{opacity:.6}
       </style><div class="w"><div class="hd"><span class="t">ТамперОС</span><button class="min" title="свернуть">_</button><button class="cls" title="спрятать (вернуть: меню Tampermonkey → ТамперОС: окно)">×</button></div>
-        <div class="main"><div class="tabs"><button data-t="streams">потоки</button><button data-t="docs">документы ТВП</button><button data-t="log">журнал</button><button class="rep">отчёты…</button></div>
-        <div class="bd"><div class="p streams"></div><div class="p docs"></div><pre class="p log"></pre></div></div></div>`;
+        <div class="main"><div class="tabs"><button data-t="streams">потоки</button><button data-t="docs">документы ТВП</button><button data-t="hx">hx</button><button data-t="log">журнал</button><button class="rep">отчёты…</button></div>
+        <div class="bd"><div class="p streams"></div><div class="p docs"></div><div class="p hx"></div><pre class="p log"></pre></div></div></div>`;
       document.documentElement.appendChild(win);
       const $ = (c) => sh.querySelector(c), hd = $('.hd');
       let grab = null;
@@ -995,12 +995,186 @@
             docBoxes.set(x.key, b);
           }
         }
+      } else if (wstate.tab === 'hx') {
+        hxPanel(sh.querySelector('.hx'));
       } else if (wstate.tab === 'log') {
         const l = sh.querySelector('.log');
         if (!l.textContent) l.textContent = LOG.join('\n') + '\n';
       }
     }
     setInterval(() => { try { renderWin(); } catch (e) { L('окно: ' + e); } }, 1000);
+
+    // ---------- харнесс hx в чате (как мост hx, но исполнитель — машина в браузере, без сервера) ----------
+    // Порядок тот же, что у hx_bridge.user.js: New берёт цель из поля ввода, создаёт сессию и вставляет стартовый текст
+    // (контракт + цель), его отправляешь сам в НОВОМ чате; дальше ▶ Step или петля: последний ответ модели → машина
+    // выполняет его по контракту → наблюдение вставляется в поле ввода (и отправляется, если стоит галочка send).
+    // Текст ответа берётся точный: из перехваченного потока, иначе через кнопку Copy сайта; разметку экрана hx не берёт
+    // (блоки v3 переносят файлы в самом тексте, а markdown сайта их портит) — так же отказывает и hx.
+    // Функции поля ввода (inputBox, setInput, pressSend) — из hx_bridge.user.js 0.1.25, автор кода — сессии Claude в hx.
+    const HXK = 'tos.hx.' + location.host;
+    const hx = Object.assign({session: '', send: false, contract: 'v3'}, GM_getValue(HXK, {}));
+    const saveHx = () => GM_setValue(HXK, {session: hx.session, send: hx.send, contract: hx.contract});
+    let hxLoop = false, hxBusy = false, hxSteps = 0, hxSentAt = 0, hxLastCap = 0, hxStatus = 'сессия не выбрана', hxLastObs = '', hxLimit = null;
+    const HX_MAX_STEPS = 15;
+    const hxOurs = new Set();
+    let hxLastUser = GM_getValue('tos.hx.user.' + location.host, '');
+    const HARNESS_TEXT = /^\s*(=== (EXIT CODE|TIMEOUT)|\[HARNESS)|\[HARNESS\]/;
+    const SELX = {
+      assistant: '.msg-assistant, [data-message-author-role="assistant"], [data-role="assistant"], [data-testid*="assistant"], .message.assistant, .assistant-message',
+      user: '.msg-user, [data-message-author-role="user"], [data-role="user"], [data-testid*="user-message"], .message.user, .user-message',
+      stop: 'button[aria-label*="Stop" i], button[data-testid*="stop" i], button[title*="Stop" i], button[aria-label*="Стоп" i], button[title*="Стоп" i]',
+      input: 'textarea, [contenteditable="true"]',
+    };
+    const hnorm = (x) => x.replace(/\s+/g, ' ').trim();
+    function hhash(x) { let h = 5381; for (let i = 0; i < x.length; i++) h = ((h << 5) + h + x.charCodeAt(i)) | 0; return x.length + ':' + h; }
+    const lastOfSel = (sel) => { const n = Array.from(document.querySelectorAll(sel)).filter((e) => !isOurs(e)); return n.length ? n[n.length - 1] : null; };
+    function inputBox() {
+      const n = Array.from(document.querySelectorAll(SELX.input)).filter((e) => !isOurs(e) && !e.readOnly &&
+        !/system/i.test(e.id + (e.getAttribute('placeholder') || '')) && !e.closest(SELX.assistant) && !e.closest('[data-state="inactive"], [hidden]'));
+      return n.length ? n[n.length - 1] : null;
+    }
+    function setInput(text) {
+      const el = inputBox();
+      if (!el) return null;
+      el.focus();
+      if (el.tagName === 'TEXTAREA') {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(el, text);
+        el.dispatchEvent(new Event('input', {bubbles: true}));
+      } else {
+        document.execCommand('selectAll', false, null);
+        document.execCommand('insertText', false, text);
+      }
+      return el;
+    }
+    const readInput = () => { const el = inputBox(); return el ? (el.tagName === 'TEXTAREA' ? el.value : vis(el)) : ''; };
+    function pressSend(el) {
+      const root = el.closest('form') || el.parentElement && el.parentElement.parentElement || document;
+      const btns = Array.from(root.querySelectorAll('button')).filter((b) => !b.disabled && !isOurs(b));
+      const name = (b) => (b.getAttribute('aria-label') || '') + ' ' + (b.title || '');
+      const btn = btns.find((b) => /send|submit|отправ/i.test(name(b))) || btns.filter((b) => b.type === 'submit' && !/attach|upload|file|image/i.test(name(b))).pop();
+      if (btn) { btn.click(); return; }
+      el.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true}));
+    }
+    function hxPaste(text, send) {
+      hxOurs.add(hhash(hnorm(text)));
+      const el = setInput(text);
+      if (!el) { hxSay('нет поля ввода на странице'); return false; }
+      hxSentAt = Date.now();
+      if (send) setTimeout(() => pressSend(el), 250);
+      return true;
+    }
+    const hxSay = (t) => { hxStatus = t; L('hx: ' + t); };
+    const generating = () => Array.from(document.querySelectorAll(SELX.stop)).some((b) => !isOurs(b));
+    // Точный текст последнего ответа: поток, пришедший после нашей вставки; иначе кнопка Copy у последнего ответа.
+    function hxStreamReply() {
+      for (let i = CAPS.length - 1; i >= 0; i--) {
+        const c = CAPS[i];
+        if (c.id <= hxLastCap || !c.done || c.t0 + 1000 < hxSentAt) continue;
+        if ((c.text || '').trim()) return c;
+      }
+      return null;
+    }
+    async function hxExact() {
+      const c = hxStreamReply();
+      if (c) return {text: c.text, cap: c, how: `поток #${c.id}`};
+      const el = lastOfSel(SELX.assistant);
+      const raw = el && await viaCopy(copyBtnFor(el));
+      if (raw) return {text: raw, cap: null, how: 'кнопка Copy сайта'};
+      return null;
+    }
+    async function hxCall(op, extra) {
+      const r = await request('hx', '', hxSay, {hx: Object.assign({op, sid: hx.session, contract: hx.contract}, extra || {})});
+      if (!r.ok) throw new Error(r.error);
+      return r.result.hx || {};
+    }
+    async function hxNew() {
+      if (!hx.session) return hxSay('впиши имя сессии');
+      let goal = readInput().trim();
+      if (/^\[HARNESS RESUME PACK\]/.test(goal)) goal = '';
+      if (goal) hxOurs.add(hhash(hnorm(goal)));
+      try {
+        const r = await hxCall('new', {goal});
+        hxPaste(r.pack, false);
+        hxLastCap = CAPS.length ? CAPS[CAPS.length - 1].id : 0;
+        hxSay('стартовый текст в поле ввода: отправь его в НОВОМ чате');
+      } catch (e) { hxSay('💥 ' + e.message); }
+    }
+    async function hxResume() {
+      try { const r = await hxCall('resume'); hxPaste(r.pack, false); hxSay('текст для продолжения в поле ввода: отправь его в НОВОМ чате'); } catch (e) { hxSay('💥 ' + e.message); }
+    }
+    async function hxStep(auto) {
+      if (hxBusy) return;
+      if (!hx.session) return hxSay('впиши имя сессии');
+      hxBusy = true;
+      try {
+        const ex = await hxExact();
+        if (!ex) { hxSay('нет точного текста ответа (ни потока, ни кнопки Copy): разметку экрана hx не берёт'); if (auto) hxLoop = false; return; }
+        if (ex.cap) hxLastCap = ex.cap.id;
+        hxSay(`шаг: ответ из ${ex.how}, ${ex.text.length} симв.…`);
+        const r = await hxCall('step', {reply: ex.text});
+        hxLastObs = r.observation || '';
+        if (r.kind === 'ran' || r.kind === 'rejected' || r.kind === 'duplicate') {
+          hxPaste(r.observation, hx.send);
+          hxSteps++;
+          hxSay(r.kind === 'ran' ? `exit ${r.exit_code}${hx.send ? ', результат отправлен' : ', результат в поле ввода: отправь'}` : r.kind === 'duplicate' ? 'этот ответ уже был: результат из БД' : 'отказ по контракту: пояснение в поле ввода');
+          if (auto && hxSteps >= HX_MAX_STEPS) { hxLoop = false; hxSay(`петля: ${HX_MAX_STEPS} шагов подряд, остановлена`); }
+        } else if (r.kind === 'done') {
+          hxSteps = 0; hxSay('DONE: задача закрыта, петля ждёт следующую цель');
+        } else if (r.kind === 'talk') {
+          hxSteps = 0; hxSay('модель спрашивает тебя: ответь в чате');
+        } else if (r.kind === 'limit') {
+          if (r.step_id != null && r.observation) hxPaste(r.observation, false);
+          hxLimit = true; hxLoop = false;
+          hxSay('лимит шагов hx: результат в поле ввода, «дальше» снимает лимит и отправляет');
+        } else if (r.kind === 'killed') {
+          hxLoop = false; hxSay('шаг остановлен по таймауту, машина перезапущена: переменные ядра потеряны');
+        } else hxSay('ответ машины: ' + JSON.stringify(r).slice(0, 200));
+      } catch (e) { hxLoop = false; hxSay('💥 ' + e.message); } finally { hxBusy = false; }
+    }
+    async function hxGoOn() {
+      try { await hxCall('go_on'); hxLimit = null; const el = inputBox(); if (el && readInput().trim()) pressSend(el); hxSentAt = Date.now(); hxSay('лимит снят, отправлено'); } catch (e) { hxSay('💥 ' + e.message); }
+    }
+    let hxStable = 0, hxSeen = '';
+    setInterval(() => {
+      if (!hx.session) return;
+      const u = lastOfSel(SELX.user);                // сообщения человека — в журнал сессии, как в hx (/user)
+      if (u) {
+        const t = vis(u).trim(), h = hhash(hnorm(t));
+        if (t && h !== hxLastUser) {
+          hxLastUser = h; GM_setValue('tos.hx.user.' + location.host, h);
+          hxSteps = 0;
+          if (!hxOurs.has(h) && !HARNESS_TEXT.test(t)) hxCall('user', {text: t}).catch((e) => hxSay('сообщение не записано: ' + e.message));
+        }
+      }
+      if (!hxLoop || hxBusy) return;
+      if (hxStreamReply()) { hxStep(true); return; }       // поток ответа завершён — шаг
+      if (CAPS.length) return;                          // на сайте есть потоки: ждём поток, а не разметку
+      const el = lastOfSel(SELX.assistant);
+      const now = el ? hhash(vis(el)) : '';
+      if (!now || generating()) { hxStable = 0; return; }
+      if (now === hxSeen) hxStable++; else { hxSeen = now; hxStable = 0; }
+      if (hxStable === 3) hxStep(true);
+    }, 700);
+    function hxPanel(box) {
+      if (!box.firstChild) {
+        box.innerHTML = `<div><input class="ses" placeholder="имя сессии" size="14"> <button class="new" title="цель = текст в поле ввода чата (пусто: модель спросит); стартовый текст вставится в поле ввода">New</button>
+          <button class="stp" title="выполнить последний ответ модели">▶ Step</button> <button class="res" title="текст для продолжения в новом чате">Resume</button>
+          <label><input type="checkbox" class="lp"> loop</label> <label><input type="checkbox" class="snd"> send</label>
+          <button class="go" hidden>дальше</button></div><div class="st"></div><pre class="obs"></pre>`;
+        const $ = (c) => box.querySelector(c);
+        $('.ses').value = hx.session;
+        $('.ses').onchange = () => { hx.session = $('.ses').value.trim(); saveHx(); hxLastUser = GM_getValue('tos.hx.user.' + location.host, ''); };
+        $('.snd').checked = hx.send;
+        $('.snd').onchange = () => { hx.send = $('.snd').checked; saveHx(); };
+        $('.lp').onchange = () => { hxLoop = $('.lp').checked; hxSteps = 0; hxSay(hxLoop ? 'петля: жду ответ модели' : 'петля выключена'); };
+        $('.new').onclick = () => hxNew(); $('.stp').onclick = () => hxStep(false); $('.res').onclick = () => hxResume(); $('.go').onclick = () => hxGoOn();
+      }
+      const $ = (c) => box.querySelector(c);
+      if ($('.lp').checked !== hxLoop) $('.lp').checked = hxLoop;
+      $('.go').hidden = !hxLimit;
+      $('.st').textContent = `${hx.session ? 'сессия ' + hx.session + ' · ' : ''}${hxStatus}`;
+      $('.obs').textContent = hxLastObs ? cut(hxLastObs, 1500) : '';
+    }
 
     // ---------- наблюдение за страницей ----------
     const state = new WeakMap(); // root → {box, text, timer}
@@ -1045,6 +1219,7 @@
 
     function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
     // для тестов
+    if (window.__TAMPEROS_TEST__) window.__tamperos_hx = {state: () => ({hxLoop, hxBusy, hxStatus, hxLastObs, hx}), hxNew, hxStep, setLoop: (v) => { hxLoop = v; }};
     if (window.__TAMPEROS_TEST__) window.__tamperos = {serialize, clusters, rootOf, markers, diagText, pageText, streamText, showPanel, startRec, stopRec, CAPS, pick, renderWin, toggleWin, getWin: () => win, wstate: () => wstate};
   }
 })();

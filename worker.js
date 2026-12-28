@@ -14,7 +14,42 @@ const PYODIDE_URL = 'https://cdn.jsdelivr.net/pyodide/v0.27.2/full/';
 const HOME = '/home';
 const CWD = '/home';   // cwd = /home: загруженные файлы видны по относительным путям
 
-let py = null, ib = null, ready = null;
+let py = null, ib = null, ready = null, hxBoot = null;
+
+// hx грузится при первом запросе: sqlite3 из Pyodide и пакет hx (hxbrowser.zip рядом со страницей) в /opt/hxbrowser.
+function hxReady() {
+  if (hxBoot) return hxBoot;
+  hxBoot = (async () => {
+    await py.loadPackage('sqlite3');
+    const z = new Uint8Array(await (await fetch('hxbrowser.zip', {cache: 'no-cache'})).arrayBuffer());
+    py.FS.writeFile('/tmp/hxbrowser.zip', z);
+    py.runPython(`
+import zipfile, shutil, sys, json, js
+shutil.rmtree('/opt/hxbrowser', ignore_errors=True)
+zipfile.ZipFile('/tmp/hxbrowser.zip').extractall('/opt/hxbrowser')
+sys.path.insert(0, '/opt/hxbrowser')
+import tos_hx
+tos_hx.set_timer(lambda t, name: js.tos_slot_begin(t, 'hx', 0), lambda: bool(js.tos_slot_end()))
+def _tos_hx(args):
+    a = json.loads(args)
+    op, sid = a['op'], a['sid']
+    if op == 'new':
+        return json.dumps({'pack': tos_hx.new_session(sid, a['goal'], a['contract'])})
+    if op == 'resume':
+        return json.dumps({'pack': tos_hx.resume(sid)})
+    if op == 'step':
+        return json.dumps(tos_hx.step(sid, a['reply'], a['again']))
+    if op == 'user':
+        tos_hx.user(sid, a['text']); return json.dumps({'ok': True})
+    if op == 'go_on':
+        tos_hx.go_on(sid); return json.dumps({'ok': True})
+    if op == 'sessions':
+        return json.dumps({'sessions': tos_hx.sessions()})
+    raise ValueError('неизвестная операция hx ' + op)
+`);
+  })();
+  return hxBoot;
+}
 
 // Хуки таймера слота: Python зовёт их из runner_tamperos._run_code.
 // slot_end возвращает true, если срок вышел по часам воркера (как сработал бы setitimer).
@@ -148,6 +183,13 @@ async function handle(m) {
     }
     case 'ls':
       return {files: toJs(g.get('_tos_ls')())};
+    case 'hx': {                                   // харнесс hx (контракт v3 и др.) прямо здесь, см. hxbrowser/tos_hx.py
+      await hxReady();
+      const args = JSON.stringify({op: m.op, sid: m.sid, goal: m.goal || '', reply: m.reply || '', text: m.text || '', contract: m.contract || 'v3', again: !!m.again});
+      const r = toJs(g.get('_tos_hx')(args));
+      await syncfs(false);
+      return {hx: JSON.parse(r)};
+    }
     default:
       throw new Error('неизвестная команда ' + m.k);
   }

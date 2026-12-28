@@ -89,6 +89,14 @@
     return {summary: '💥 машина: ' + r.error + '\n📊 total: 0/0', results: [], journal: ''};
   }
 
+  // Харнесс hx: операция new/step/resume/user/go_on над сессией (см. hxbrowser/tos_hx.py).
+  async function runHx(a) {
+    const r = await call({k: 'hx', op: a.op, sid: a.sid, goal: a.goal, reply: a.reply, text: a.text, contract: a.contract, again: a.again});
+    if (r.k === 'done') { refreshFiles(); return {summary: 'hx ' + a.op, hx: r.hx}; }
+    if (r.k === 'killed') return {summary: 'hx: шаг остановлен по таймауту, машина перезапущена (переменные ядра потеряны)', hx: {kind: 'killed'}};
+    throw new Error(r.error || 'hx не ответил');
+  }
+
   // Запросы от хост-скрипта Tampermonkey.
   window.addEventListener('message', async (e) => {
     if (e.origin !== location.origin || typeof e.data !== 'string' || !e.data.startsWith('{"tos"')) return;
@@ -101,6 +109,7 @@
       let result;
       if (m.kind === 'tvp') result = await runTvp(m.doc);
       else if (m.kind === 'save') result = await saveText(m.path, m.doc);
+      else if (m.kind === 'hx') result = await runHx(m.hx || {});
       else throw new Error('неизвестный вид запроса ' + m.kind);
       log(`ответ ${m.id}: ${result.summary.split('\n').slice(-1)[0]}`);
       tellHost({tos: 'res', id: m.id, ok: true, result});

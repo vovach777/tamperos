@@ -48,6 +48,15 @@ function spawn(interrupt) {
   const z = await m.call({ k: 'zip' }); check(z.data && z.data.byteLength > 20, 'zip /home: ' + (z.data && z.data.byteLength) + ' байт');
   const pyr = await m.call({ k: 'py', code: 'print(open("proj/a.txt").read()); 6*7' });
   check(pyr.out.trim() === 'hello' && pyr.value === '42', 'консоль (cwd=/home): ' + JSON.stringify(pyr));
+  // --- харнесс hx (контракт v3) в браузере: стартовый текст, шаг с переменной, следующий шаг её видит, check.py, DONE
+  const hn = await m.call({ k: 'hx', op: 'new', sid: 'demo', goal: 'Посчитай 6*7 и положи в res.txt', contract: 'v3' });
+  check(hn.hx && /^\[HARNESS RESUME PACK\] demo/.test(hn.hx.pack) && /ЗАДАЧА 1:/.test(hn.hx.pack), 'hx: стартовый текст (контракт v3 + цель), ' + (hn.hx ? hn.hx.pack.length : 0) + ' симв.' + (hn.error ? ' ' + hn.error : ''));
+  const h1 = await m.call({ k: 'hx', op: 'step', sid: 'demo', reply: 'STEP 1\n<<<RUN\nx = 6*7\nprint("x =", x)\n>>>\n' });
+  check(h1.hx && h1.hx.kind === 'ran' && /x = 42/.test(h1.hx.observation), 'hx: шаг 1 выполнен: ' + JSON.stringify(h1.hx && h1.hx.observation));
+  const h2 = await m.call({ k: 'hx', op: 'step', sid: 'demo', reply: '<<<RUN\nopen("res.txt","w").write(str(x))\nprint("записал", x)\n>>>\n<<<WRITE path=check.py\nassert open("res.txt").read().strip() == "42"\nprint("CHECK: 1/1")\n>>>\nDONE\nЗаписал 42 в res.txt.' });
+  check(h2.hx && h2.hx.kind === 'done' && /VERIFIED/.test(h2.hx.observation) && /записал 42/.test(h2.hx.observation), 'hx: шаг 2 видит x из шага 1 (ядро живёт), check.py → VERIFIED: ' + (h2.hx ? h2.hx.kind : h2.error));
+  const hl = await m.call({ k: 'ls' });
+  check(hl.files.some(([p]) => p === 'hx/harness.db') && hl.files.some(([p]) => /hx\/workspaces\/demo\/res\.txt/.test(p)), 'hx: БД и воркспейс в /home/hx (IndexedDB)');
   await m.w.terminate();
   // Перезапуск: файлы должны пережить новый воркер (IDBFS; здесь fake-indexeddb в том же процессе).
   // fake-indexeddb живёт в памяти каждого потока, поэтому настоящую персистентность проверит только браузер.
