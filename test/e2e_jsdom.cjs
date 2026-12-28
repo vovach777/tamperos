@@ -126,6 +126,7 @@ async function tvpLoop(ok) {
   X.__TAMPEROS_TEST__ = true; X.TextDecoder = TextDecoder;
   const replies = [
     'Проверяю: машина считает. Гипотеза: 2**10 = 1024.\n```tvp\n!init: TIMEOUT=5\n!def two()\n    return 1 + 1\n!table: demo\n| что | слот |\n|---|---|\n| степень | `!two() ** 10` |\n| проверка | `!?prep__demo__1 == 1024` |\n```\n',
+    'Сейчас подумаю над следующим шагом, документ пришлю позже.',
     'DONE\n- 2**10 = 1024, проверено слотом.',
   ];
   let turn = 0; const seenByModel = [];
@@ -150,7 +151,7 @@ async function tvpLoop(ok) {
   });
   const L = X.__tamperos_tl;
   const inp = L.inputsText().join('\n');
-  const c0 = /поле ввода: textarea\[id="in"\]/.test(inp) && /кнопка «отправить»: button\[type="submit"\]\[aria-label="Send"\]/.test(inp);
+  const c0 = /поле ввода \[общий\]: textarea\[id="in"\]/.test(inp) && /кнопка «отправить» \[эвристика\]: button\[type="submit"\]\[aria-label="Send"\]/.test(inp);
   console.log((c0 ? 'OK   ' : 'FAIL ') + 'поиск поля ввода и кнопки «отправить»:\n' + inp);
   X.__tamperos.toggleWin();
   const w = X.__tamperos.getWin();
@@ -161,15 +162,45 @@ async function tvpLoop(ok) {
   let st = '';
   for (let i = 0; i < 120 && !/DONE/.test(st); i++) { await new Promise((r) => setTimeout(r, 500)); st = L.tl.status; }
   console.log('ТВП-петля: ' + st + ' · модель получила сообщений: ' + seenByModel.length);
-  const c2 = seenByModel.length === 2 && /^Ты подключена к реальной машине/.test(seenByModel[0]) && /ЦЕЛЬ: Посчитай 2\*\*10 и проверь$/.test(seenByModel[0]);
+  const c2 = seenByModel.length === 3 && /^Ты подключена к реальной машине/.test(seenByModel[0]) && /ЦЕЛЬ: Посчитай 2\*\*10 и проверь$/.test(seenByModel[0]);
   console.log((c2 ? 'OK   ' : 'FAIL ') + '«Начать»: стартовый промпт ТВП с целью отправлен в чат, вкладка «ТВП-петля» по умолчанию');
   const c3 = /📊 total: 2\/2/.test(seenByModel[1] || '') && /— слоты —/.test(seenByModel[1]) && /— что мост отправил —/.test(seenByModel[1]) && /источник: поток #/.test(seenByModel[1]);
   console.log((c3 ? 'OK   ' : 'FAIL ') + 'шаг: документ из потока → машина → «копировать всё» отправлен модели:\n' + (seenByModel[1] || '').split('\n').slice(0, 4).map((x) => '    ' + x).join('\n'));
-  const c4 = /DONE/.test(st) && !L.tl.on;
-  console.log((c4 ? 'OK   ' : 'FAIL ') + 'DONE модели останавливает петлю');
+  const c4 = /DONE/.test(st) && !L.tl.on && /^В твоём ответе нет документа ТВП/.test(seenByModel[2] || '');
+  console.log((c4 ? 'OK   ' : 'FAIL ') + 'ответ без документа → напоминание формата модели; DONE останавливает петлю');
   return ok && c0 && c1 && c2 && c3 && c4;
 }
 // Машина поднимается только по первому запросу: страница, где ничего не прогоняли, Pyodide не грузит.
+
+// 0.4.1: свои селекторы для сайта. Сайт с нестандартной разметкой: поле — div contenteditable="plaintext-only",
+// кнопка — div role=button, ответы — .bubble.bot. Общие правила поле не находят; выбор кликом и сохранение — находят.
+async function siteSelectors(ok) {
+  const S = tab('odd', 'https://odd.example/', '<!doctype html><body><div class="bubble bot">ответ 1</div><div class="bubble me">вопрос</div><div class="bubble bot">ответ 2</div><div class="composer-x" contenteditable="plaintext-only">…</div><div role="button" class="go-btn" aria-label="Go">→</div></body>');
+  S.__TAMPEROS_TEST__ = true;
+  runUserscript(S, USER);
+  const L = S.__tamperos_tl;
+  const c1 = L.inputBox() === null && /НЕ НАЙДЕНО/.test(L.inputsText()[0]);
+  console.log((c1 ? 'OK   ' : 'FAIL ') + 'общие правила не нашли нестандартное поле ввода: ' + L.inputsText()[0]);
+  S.__tamperos.toggleWin();
+  const w = S.__tamperos.getWin(); w.shadowRoot.querySelector('.tabs button[data-t="site"]').click();
+  await new Promise((r) => setTimeout(r, 600));
+  const sp = w.shadowRoot.querySelector('.site');
+  const clickPick = async (k, el) => { sp.querySelector(`[data-pick="${k}"]`).click(); el.dispatchEvent(new S.MouseEvent('click', { bubbles: true, cancelable: true })); await new Promise((r) => setTimeout(r, 50)); return sp.querySelector(`input[data-k="${k}"]`).value; };
+  let siteClicked = 0; S.document.querySelector('.go-btn').addEventListener('click', () => siteClicked++);
+  const vIn = await clickPick('input', S.document.querySelector('.composer-x'));
+  const vSend = await clickPick('send', S.document.querySelector('.go-btn'));
+  const vBot = await clickPick('assistant', S.document.querySelectorAll('.bot')[1]);
+  console.log(`  выбрано кликом: поле ${vIn} · кнопка ${vSend} · ответы ${vBot} · клик дошёл до сайта ${siteClicked} раз`);
+  sp.querySelector('.sv').click();
+  const saved = store.get('tos.sel.odd.example') || {};
+  const c2 = siteClicked === 0 && saved.input && saved.send && saved.assistant === vBot;
+  console.log((c2 ? 'OK   ' : 'FAIL ') + 'выбор кликом: клик не доходит до сайта, селекторы сохранены для odd.example');
+  const ib = L.inputBox(), sb = ib && L.sendBtn(ib);
+  const diag = L.inputsText().join('\n');
+  const c3 = ib === S.document.querySelector('.composer-x') && sb === S.document.querySelector('.go-btn') && /сообщения модели \[свой для сайта\]: найдено 2/.test(diag);
+  console.log((c3 ? 'OK   ' : 'FAIL ') + 'со своими селекторами найдены поле, кнопка и 2 ответа модели:\n' + diag.split('\n').map((x) => '    ' + x).join('\n'));
+  return ok && c1 && c2 && c3;
+}
 async function lazyKernel(ok) {
   const P = tab('quiet', 'https://quiet.example/', '<!doctype html><body><p>обычный сайт</p><pre><code>!table: t\n| 1 | `!?1 == 1` |</code></pre></body>');
   P.__TAMPEROS_TEST__ = true;
@@ -333,7 +364,7 @@ async function lossySite(ok) {
       console.log(det.split('\n').slice(0, 3).join('\n') + '\n…');
       // --- диагностика, анализ страницы, сохранение в /home, запись изменений ---
       const diag = t.diagText();
-      const c1 = /машина на этой странице: готова/.test(diag) && /поле ввода: /.test(diag) && /ТВП-петля: выкл/.test(diag) && !/tos\.(lock|hb|req|res)/.test(diag);
+      const c1 = /машина на этой странице: готова/.test(diag) && /поле ввода \[общий\]: /.test(diag) && /ТВП-петля: выкл/.test(diag) && !/tos\.(lock|hb|req|res)/.test(diag);
       console.log((c1 ? 'OK   ' : 'FAIL ') + 'диагностика: машина этой страницы готова, поле ввода, петля; следов канала между вкладками нет'); ok = ok && c1;
       const page = await t.pageText();
       const c2 = /документ 2:/.test(page) && /отправка == Copy: да/.test(page) && /область чата:/.test(page);
@@ -365,6 +396,7 @@ async function lossySite(ok) {
       ok = (await hxChat(ok));
       ok = (await tvpLoop(ok));
       ok = (await lazyKernel(ok));
+      ok = (await siteSelectors(ok));
       console.log(ok ? 'E2E OK' : 'E2E FAIL');
       process.exit(ok ? 0 : 1);
     }

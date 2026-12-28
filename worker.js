@@ -97,8 +97,34 @@ def _tos_stop():
     return bool(js.tos_slot_end())
 _tvp.set_timer(_tos_start, _tos_stop)
 _tvp_persist = {}
-def _tos_run_tvp(doc):
-    summary, results, journal = _tvp.run_doc(doc, _tvp_persist)
+def _tos_doc_error(doc, e):
+    # Сбой раннера на всём документе (!def не компилируется, ошибка разбора и т.п.) — это результат прогона,
+    # его получает модель: что упало, где и почему. Сам раннер не меняем.
+    where = ""
+    if isinstance(e, SyntaxError):
+        try:
+            for it in _tvp.parse_doc(doc):
+                if it[0] == "def":
+                    try:
+                        h = it[1][6:].strip() if it[1].startswith("async ") else it[1]
+                        compile(("async def " if it[1].startswith("async ") else "def ") + h + ":\\n" + "\\n".join(it[2]), "<def>", "exec")
+                    except SyntaxError as e2:
+                        ln = (e2.lineno or 1) - 1
+                        txt = (e2.text or (it[2][ln - 1] if 0 < ln <= len(it[2]) else "")).strip()
+                        where = " в !def %s, строка %s тела: %s" % (it[1], ln, txt)
+                        e = e2
+                        break
+        except Exception:
+            pass
+    msg = "%s: %s%s" % (type(e).__name__, getattr(e, "msg", None) or e, where)
+    if "await" in msg and "async" in msg:
+        msg += " — для await пиши !def async имя(...)"
+    return {"summary": "💥 документ не выполнен: " + msg + "\\n📊 total: 0/0 — прогон не начался, исправь документ", "results": [], "journal": "", "doc_error": msg}
+async def _tos_run_tvp(doc):
+    try:
+        summary, results, journal = await _tvp.run_doc_async(doc, _tvp_persist)
+    except Exception as e:
+        return _tos_doc_error(doc, e)
     rows = [[t, n, s, shown, ok, why] for (t, n, s, shown, ok, why) in results]
     return {"summary": summary, "results": rows, "journal": repr(journal)}
 def _tos_zip_home():
@@ -143,7 +169,7 @@ async function handle(m) {
   const g = py.globals;
   switch (m.k) {
     case 'tvp': {
-      const r = toJs(g.get('_tos_run_tvp')(m.doc));
+      const r = toJs(await g.get('_tos_run_tvp')(m.doc));   // корутина: слоты могут ждать промисы браузера
       await syncfs(false);
       return r;
     }

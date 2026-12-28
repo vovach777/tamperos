@@ -6,8 +6,23 @@
 (worker.js) ставит свои start/stop, а таймаут делает главный поток браузера:
 terminate() воркера (по умолчанию) или прерывание через interrupt buffer (опция).
 Прерывание приходит в Python как KeyboardInterrupt и считается таймаутом слота.
+
+С ТамперОС 0.4.1 (решение Владимира): `!def async имя(...)` и `await` в слотах. Ядро раннера — корутина
+run_doc_async: слот компилируется с PyCF_ALLOW_TOP_LEVEL_AWAIT и, если в нём есть await, ожидается.
+run_doc — прежняя синхронная обёртка: документ без await проходит её за один шаг корутины, поэтому
+на CPython вывод тот же, что у v0.6.1. В браузере воркер ждёт run_doc_async (промисы браузера, js.fetch).
 """
 import ast, re, signal, sys
+
+_TLA = getattr(ast, 'PyCF_ALLOW_TOP_LEVEL_AWAIT', 0x2000)
+_CO_COROUTINE = 0x80
+
+async def _ev(code_obj, ns):
+    # eval слота; если в нём был await верхнего уровня, eval вернул корутину — ждём её
+    r = eval(code_obj, ns)
+    if code_obj.co_flags & _CO_COROUTINE:
+        r = await r
+    return r
 
 def _sig_start(timeout):
     def handler(sig, frm):
@@ -34,14 +49,14 @@ PREP_RE = re.compile(r"^prep(\d+$|__)")
 class SlotTimeout(Exception):
     pass
 
-def _run_code(code, ns, timeout):
+async def _run_code(code, ns, timeout):
     timer = _TIMER
     if timer is None:
-        return _run_body(code, ns, timeout)
+        return await _run_body(code, ns, timeout)
     timer[0](timeout)
     expired = False
     try:
-        res = _run_body(code, ns, timeout)
+        res = await _run_body(code, ns, timeout)
     except KeyboardInterrupt:
         res = (None, f"⏱ timeout >{timeout}s")
     finally:
@@ -52,7 +67,7 @@ def _run_code(code, ns, timeout):
         return None, f"⏱ timeout >{timeout}s"
     return res
 
-def _run_body(code, ns, timeout):
+async def _run_body(code, ns, timeout):
     try:
         try:
             tree = ast.parse(code)
@@ -60,7 +75,7 @@ def _run_body(code, ns, timeout):
             return None, f"💥 SyntaxError: {e.msg}"
         if len(tree.body) == 1 and isinstance(tree.body[0], ast.Expr):
             try:
-                val = eval(compile(ast.Expression(tree.body[0].value), "<slot>", "eval"), ns)
+                val = await _ev(compile(ast.Expression(tree.body[0].value), "<slot>", "eval", flags=_TLA), ns)
                 return val, None
             except SlotTimeout:
                 raise
@@ -69,15 +84,15 @@ def _run_body(code, ns, timeout):
         if tree.body and isinstance(tree.body[-1], ast.Expr):
             pre = ast.Module(body=tree.body[:-1], type_ignores=[])
             try:
-                exec(compile(pre, "<slot>", "exec"), ns)
-                val = eval(compile(ast.Expression(tree.body[-1].value), "<slot>", "eval"), ns)
+                await _ev(compile(pre, "<slot>", "exec", flags=_TLA), ns)
+                val = await _ev(compile(ast.Expression(tree.body[-1].value), "<slot>", "eval", flags=_TLA), ns)
                 return val, None
             except SlotTimeout:
                 raise
             except Exception as e:
                 return None, f"💥 {type(e).__name__}: {e}"
         try:
-            exec(compile(tree, "<slot>", "exec"), ns)
+            await _ev(compile(tree, "<slot>", "exec", flags=_TLA), ns)
             return None, None
         except SlotTimeout:
             raise
@@ -142,6 +157,15 @@ def _fmt(val):
     return "∅" if val is None else repr(val).replace("|", "\\|")
 
 def run_doc(doc_text, persistent_journal=None):
+    co = run_doc_async(doc_text, persistent_journal)
+    try:
+        co.send(None)
+    except StopIteration as e:
+        return e.value
+    co.close()
+    raise RuntimeError("в документе await, который ждёт по-настоящему: такой документ выполняет только машина ТамперОС в браузере")
+
+async def run_doc_async(doc_text, persistent_journal=None):
     items = parse_doc(doc_text)
     init_all = {}
     seen_body = False
@@ -163,12 +187,19 @@ def run_doc(doc_text, persistent_journal=None):
     timeout = init_all.get("TIMEOUT", DEFAULT_TIMEOUT)
     journal = {} if fresh else (persistent_journal if persistent_journal is not None else {})
     helpers = {"raises": lambda fn: _raises(fn)}
+    if sys.platform == "emscripten":          # в браузере слоты видят js (await js.fetch(url) и т.п.)
+        import js
+        helpers["js"] = js
     for it in items:
         if it[0] == "def":
-            src = "def " + it[1] + ":\n" + "\n".join(it[2])
+            hdr = it[1]
+            is_async = hdr.startswith("async ")
+            if is_async:
+                hdr = hdr[6:].strip()
+            src = ("async def " if is_async else "def ") + hdr + ":\n" + "\n".join(it[2])
             ns = {}
             exec(src, ns)
-            helpers[it[1].split("(")[0].strip()] = ns[it[1].split("(")[0].strip()]
+            helpers[hdr.split("(")[0].strip()] = ns[hdr.split("(")[0].strip()]
     base = dict(helpers)
     for k, v in init_all.items():
         base[k] = v
@@ -206,7 +237,7 @@ def run_doc(doc_text, persistent_journal=None):
         tables_summary[cur_name][1] += 1
         n = len(results) + 1
         _SLOT_INFO["table"], _SLOT_INFO["n"] = cur_name, n
-        val, err = _run_code(code, table_ns, timeout)
+        val, err = await _run_code(code, table_ns, timeout)
         if err is not None:
             results.append((cur_name, n, it[1], err, False, err))
             kind = err[2:].split(":")[0].strip() if err.startswith("💥") else err

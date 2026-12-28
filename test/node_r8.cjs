@@ -43,6 +43,12 @@ function spawn(interrupt) {
     const x = await m.call({ k: 'tvp', doc: fs.readFileSync(path.join(docsDir, f), 'utf8') });
     console.log('== ' + f + '\n' + (x.summary || x.error));
   }
+  // сбой !def (как на oxalpha: await вне async) — это результат прогона, а не падение машины
+  const de = await m.call({ k: 'tvp', doc: '!def get(url)\n    r = await js.fetch(url)\n    return r\n!table: t\n| 1 | `!?1 == 1` |\n' });
+  check(de.k === 'done' && /💥 документ не выполнен: SyntaxError: 'await' outside async function в !def get\(url\), строка 1 тела: r = await js.fetch\(url\)/.test(de.summary) && /total: 0\/0/.test(de.summary), 'сбой !def → сводка для модели: ' + JSON.stringify(de.summary || de.error || de));
+  // await в слотах и async !def (решение Владимира в 0.4.1): ждём промис браузера и корутину
+  const aw = await m.call({ k: 'tvp', doc: '!def async twice(x)\n    import asyncio\n    await asyncio.sleep(0.01)\n    return 2 * x\n!table: a\n| 1 | `!await twice(21)` |\n| 2 | `!?prep__a__1 == 42` |\n| 3 | `!(await js.Promise.resolve(7))` |\n' });
+  check(aw.k === 'done' && /total: 3\/3/.test(aw.summary), 'await в слотах и !def async: ' + JSON.stringify(aw.summary || aw.error || aw));
   await m.call({ k: 'put', files: [{ path: 'proj/a.txt', data: new TextEncoder().encode('hello').buffer }] });
   const ls = await m.call({ k: 'ls' }); check(JSON.stringify(ls.files) === '[["proj/a.txt",5]]', '/home: put + ls ' + JSON.stringify(ls.files));
   const z = await m.call({ k: 'zip' }); check(z.data && z.data.byteLength > 20, 'zip /home: ' + (z.data && z.data.byteLength) + ' байт');

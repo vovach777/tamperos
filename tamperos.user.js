@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ТамперОС
 // @namespace    tamperos
-// @version      0.4.0
+// @version      0.4.1
 // @description  Харнесс в браузере: своя машина (Pyodide) прямо на странице чата; находит ТВП в ответах, гоняет и петлёй отдаёт результат модели.
 // @match        *://*/*
 // @noframes
@@ -226,6 +226,7 @@
     GM_registerMenuCommand('ТамперОС: окно (показать / спрятать)', () => toggleWin());
     GM_registerMenuCommand('ТамперОС: диагностика (сразу в буфер)', () => { showPanel('diag'); copyOut(diagText()); panel.shadowRoot.querySelector('.st').textContent = 'диагностика скопирована в буфер — вставь её в чат'; });
     GM_registerMenuCommand('ТамперОС: показать поле ввода и кнопку', () => showInputs());
+    GM_registerMenuCommand('ТамперОС: селекторы этого сайта…', () => { wstate.tab = 'site'; wstate.hidden = true; toggleWin(); });
     GM_registerMenuCommand('ТамперОС: анализ страницы', () => showPanel('page'));
     GM_registerMenuCommand('ТамперОС: поток ответов (перехват)', () => showPanel('stream'));
     GM_registerMenuCommand('ТамперОС: шаблон адреса перехвата…', () => {
@@ -579,8 +580,9 @@
     // Поле ввода и кнопка «отправить», как их нашёл мост (подсветка: меню «ТамперОС: показать поле ввода и кнопку»).
     function inputsText() {
       const el = inputBox(), b = el && sendBtn(el);
-      return [`поле ввода: ${el ? hxPath(el) : 'НЕ НАЙДЕНО (ищу ' + SELX.input + ')'}`,
-        `кнопка «отправить»: ${b ? hxPath(b) + `  «${label(b).slice(0, 40)}»` : el ? 'не найдена — отправка нажатием Enter в поле' : '—'}`];
+      return [`поле ввода [${selSrc('input')}]: ${el ? hxPath(el) : 'НЕ НАЙДЕНО (ищу ' + sel('input') + ')'}`,
+        `кнопка «отправить» [${selSrc('send')}]: ${b ? hxPath(b) + `  «${label(b).slice(0, 40)}»` : el ? 'не найдена — отправка нажатием Enter в поле' : '—'}`,
+        ...['assistant', 'user', 'stop'].map((k) => `${SEL_NAMES[k]} [${selSrc(k)}]: найдено ${qsa(sel(k)).length}${badSel(sel(k)) ? ' — НЕВЕРНЫЙ СЕЛЕКТОР' : ''}${selSite[k] ? ' · ' + selSite[k] : ''}`)];
     }
     function showInputs() {
       unmark();
@@ -915,8 +917,8 @@
         .it pre{white-space:pre-wrap;margin:2px 0;max-height:12em;overflow:auto;opacity:.85}
         .muted{opacity:.6}
       </style><div class="w"><div class="hd"><span class="v"></span><span class="t">ТамперОС</span><button class="min" title="свернуть">_</button><button class="cls" title="спрятать (вернуть: меню Tampermonkey → ТамперОС: окно)">×</button></div>
-        <div class="main"><div class="tabs"><button data-t="loop">ТВП-петля</button><button data-t="streams">потоки</button><button data-t="docs">документы ТВП</button><button data-t="hx">hx v3</button><button data-t="machine">машина</button><button data-t="log">журнал</button><button class="rep">отчёты…</button></div>
-        <div class="bd"><div class="p loop"></div><div class="p streams"></div><div class="p docs"></div><div class="p hx"></div><div class="p machine"></div><pre class="p log"></pre></div></div></div>`;
+        <div class="main"><div class="tabs"><button data-t="loop">ТВП-петля</button><button data-t="streams">потоки</button><button data-t="docs">документы ТВП</button><button data-t="hx">hx v3</button><button data-t="machine">машина</button><button data-t="site">сайт</button><button data-t="log">журнал</button><button class="rep">отчёты…</button></div>
+        <div class="bd"><div class="p loop"></div><div class="p streams"></div><div class="p docs"></div><div class="p hx"></div><div class="p machine"></div><div class="p site"></div><pre class="p log"></pre></div></div></div>`;
       document.documentElement.appendChild(win);
       const $ = (c) => sh.querySelector(c), hd = $('.hd');
       let grab = null;
@@ -1005,6 +1007,8 @@
         hxPanel(sh.querySelector('.hx'));
       } else if (wstate.tab === 'machine') {
         mPanel(sh.querySelector('.machine'));
+      } else if (wstate.tab === 'site') {
+        sitePanel(sh.querySelector('.site'));
       } else if (wstate.tab === 'log') {
         const l = sh.querySelector('.log');
         if (!l.textContent) l.textContent = LOG.join('\n') + '\n';
@@ -1027,18 +1031,31 @@
     const hxOurs = new Set();
     let hxLastUser = GM_getValue('tos.hx.user.' + location.host, '');
     const HARNESS_TEXT = /^\s*(=== (EXIT CODE|TIMEOUT)|\[HARNESS)|\[HARNESS\]/;
-    const SELX = {
+    // Селекторы элементов чата. Порядок: свои для этого сайта (вкладка «сайт» окна, хранятся в tos.sel.<host>) →
+    // встроенный адаптер для хоста (SITE_ADAPTERS) → общие правила. Пустое значение = следующий уровень.
+    const SELX_GEN = {
+      input: 'textarea, [contenteditable="true"]',
+      send: '',                                       // общее правило — эвристика sendBtn() возле поля ввода
       assistant: '.msg-assistant, [data-message-author-role="assistant"], [data-role="assistant"], [data-testid*="assistant"], .message.assistant, .assistant-message',
       user: '.msg-user, [data-message-author-role="user"], [data-role="user"], [data-testid*="user-message"], .message.user, .user-message',
       stop: 'button[aria-label*="Stop" i], button[data-testid*="stop" i], button[title*="Stop" i], button[aria-label*="Стоп" i], button[title*="Стоп" i]',
-      input: 'textarea, [contenteditable="true"]',
     };
+    const SEL_NAMES = {input: 'поле ввода', send: 'кнопка «отправить»', assistant: 'сообщения модели', user: 'сообщения человека', stop: 'кнопка «стоп» генерации'};
+    const SITE_ADAPTERS = {};                        // {host: {input, send, assistant, user, stop}} — пока нет ни одного
+    const SELK = 'tos.sel.' + location.host;
+    let selSite = GM_getValue(SELK, {});
+    const sel = (k) => selSite[k] || (SITE_ADAPTERS[location.host] || {})[k] || SELX_GEN[k];
+    const selSrc = (k) => (selSite[k] ? 'свой для сайта' : (SITE_ADAPTERS[location.host] || {})[k] ? 'встроенный адаптер' : SELX_GEN[k] ? 'общий' : 'эвристика');
+    function qsa(s) { if (!s) return []; try { return Array.from(document.querySelectorAll(s)).filter((e) => !isOurs(e)); } catch (_) { return []; } }
+    const badSel = (s) => { if (!s) return ''; try { document.querySelector(s); return ''; } catch (e) { return 'неверный селектор'; } };
+    const SELX = new Proxy({}, {get: (t, k) => sel(k)});
     const hnorm = (x) => x.replace(/\s+/g, ' ').trim();
     function hhash(x) { let h = 5381; for (let i = 0; i < x.length; i++) h = ((h << 5) + h + x.charCodeAt(i)) | 0; return x.length + ':' + h; }
-    const lastOfSel = (sel) => { const n = Array.from(document.querySelectorAll(sel)).filter((e) => !isOurs(e)); return n.length ? n[n.length - 1] : null; };
+    const lastOfSel = (s) => { const n = qsa(s); return n.length ? n[n.length - 1] : null; };
     function inputBox() {
-      const n = Array.from(document.querySelectorAll(SELX.input)).filter((e) => !isOurs(e) && !e.readOnly &&
-        !/system/i.test(e.id + (e.getAttribute('placeholder') || '')) && !e.closest(SELX.assistant) && !e.closest('[data-state="inactive"], [hidden]'));
+      const asel = sel('assistant');
+      const n = qsa(sel('input')).filter((e) => !e.readOnly && !/system/i.test(e.id + (e.getAttribute('placeholder') || '')) &&
+        !(asel && !badSel(asel) && e.closest(asel)) && !e.closest('[data-state="inactive"], [hidden]'));
       return n.length ? n[n.length - 1] : null;
     }
     function setInput(text) {
@@ -1056,6 +1073,7 @@
     }
     const readInput = () => { const el = inputBox(); return el ? (el.tagName === 'TEXTAREA' ? el.value : vis(el)) : ''; };
     function sendBtn(el) {
+      if (sel('send')) { const b = qsa(sel('send')).filter((x) => !x.disabled); return b.length ? b[b.length - 1] : null; }
       const root = el.closest('form') || el.parentElement && el.parentElement.parentElement || document;
       const btns = Array.from(root.querySelectorAll('button')).filter((b) => !b.disabled && !isOurs(b));
       const name = (b) => (b.getAttribute('aria-label') || '') + ' ' + (b.title || '');
@@ -1075,7 +1093,7 @@
       return true;
     }
     const hxSay = (t) => { hxStatus = t; L('hx: ' + t); wantRender(); };
-    const generating = () => Array.from(document.querySelectorAll(SELX.stop)).some((b) => !isOurs(b));
+    const generating = () => qsa(sel('stop')).length > 0;
     // Точный текст последнего ответа: поток, пришедший после нашей вставки; иначе кнопка Copy у последнего ответа.
     function hxStreamReply() {
       for (let i = CAPS.length - 1; i >= 0; i--) {
@@ -1196,6 +1214,65 @@
       $('.obs').textContent = hxLastObs ? cut(hxLastObs, 1500) : '';
     }
 
+    // ---------- вкладка «сайт»: свои селекторы для этого сайта ----------
+    // Для каждого элемента: поле с CSS-селектором, «выбрать» (следующий клик по странице указывает элемент,
+    // клик не доходит до сайта; Esc — отмена), «проверить» (сколько нашлось + подсветка). Пусто = общее правило.
+    let picking = null;
+    const cssEsc = (x) => (typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(x) : String(x).replace(/[^\w-]/g, (c) => '\\' + c));
+    function cssOf(el, k) {
+      if (k === 'send') el = el.closest('button,[role=button]') || el;
+      if (k === 'input') el = el.closest('textarea,[contenteditable="true"],input') || el;
+      const tag = el.tagName.toLowerCase();
+      const okCls = (c) => /^[A-Za-z_-][\w-]*$/.test(c) && !/\d{3,}/.test(c) && c.length < 40;
+      const cls = Array.from(el.classList).filter(okCls).slice(0, 3);
+      const attr = (names) => { for (const n of names) { const v = el.getAttribute(n); if (v && v.length < 40) return `${tag}[${n}="${v.replace(/"/g, '\\"')}"]`; } return null; };
+      if ((k === 'input' || k === 'send') && el.id && !/\d{3,}/.test(el.id)) return '#' + cssEsc(el.id);
+      return attr(['data-testid', 'data-message-author-role', 'data-role', 'aria-label', 'name']) ||
+        (cls.length ? tag + '.' + cls.map(cssEsc).join('.') : null) || attr(['role', 'type']) || tag;
+    }
+    function pickEl(k, done) {
+      if (picking) picking.stop();
+      let hov = null;
+      const over = (e) => { if (isOurs(e.target)) return; unmark(); hov = e.target; mark(hov, '#a0a', 'клик — ' + SEL_NAMES[k]); };
+      const click = (e) => {
+        if (isOurs(e.target)) return;
+        e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation();
+        stop(); done(cssOf(e.target, k));
+      };
+      const key = (e) => { if (e.key === 'Escape') { stop(); done(null); } };
+      const stop = () => { document.removeEventListener('mouseover', over, true); document.removeEventListener('click', click, true); document.removeEventListener('keydown', key, true); unmark(); picking = null; };
+      document.addEventListener('mouseover', over, true); document.addEventListener('click', click, true); document.addEventListener('keydown', key, true);
+      picking = {stop};
+    }
+    function sitePanel(box) {
+      if (!box.firstChild) {
+        box.innerHTML = `<div class="muted">Свои селекторы для ${location.host}. Пусто — общее правило. «выбрать» — потом кликни элемент на странице.</div>` +
+          Object.keys(SEL_NAMES).map((k) => `<div style="margin:3px 0"><b>${SEL_NAMES[k]}</b><br><input data-k="${k}" style="width:62%" placeholder="${(SELX_GEN[k] || 'эвристика возле поля ввода').replace(/"/g, '&quot;').slice(0, 60)}"> <button data-pick="${k}">выбрать</button> <button data-test="${k}">проверить</button> <span data-st="${k}"></span></div>`).join('') +
+          `<div><button class="sv">сохранить</button> <button class="rs">сбросить всё</button> <span class="ss"></span></div>`;
+        const $ = (c) => box.querySelector(c);
+        const inp = (k) => box.querySelector(`input[data-k="${k}"]`), st = (k, t) => { box.querySelector(`[data-st="${k}"]`).textContent = t; };
+        for (const k of Object.keys(SEL_NAMES)) {
+          inp(k).value = selSite[k] || '';
+          box.querySelector(`[data-pick="${k}"]`).onclick = () => { st(k, 'кликни элемент на странице (Esc — отмена)…'); pickEl(k, (css) => { if (css) { inp(k).value = css; test(k); } else st(k, 'отменено'); }); };
+          box.querySelector(`[data-test="${k}"]`).onclick = () => test(k);
+        }
+        function test(k) {
+          const s = inp(k).value.trim() || sel(k);
+          if (!s) return st(k, 'эвристика: ' + (k === 'send' && inputBox() && sendBtn(inputBox()) ? 'нашлась' : 'не нашлась'));
+          if (badSel(s)) return st(k, 'неверный селектор');
+          const n = qsa(s); unmark(); n.slice(-20).forEach((e, i) => mark(e, '#a0a', `${SEL_NAMES[k]} ${i + 1}`)); setTimeout(unmark, 6000);
+          st(k, `найдено ${n.length}`);
+        }
+        $('.sv').onclick = () => {
+          const v = {}; let bad = '';
+          for (const k of Object.keys(SEL_NAMES)) { const x = inp(k).value.trim(); if (x) { if (badSel(x)) bad += ' ' + SEL_NAMES[k]; else v[k] = x; } }
+          if (bad) return ($('.ss').textContent = 'неверный селектор:' + bad);
+          selSite = v; GM_setValue(SELK, v); $('.ss').textContent = 'сохранено для ' + location.host; L('селекторы сайта: ' + JSON.stringify(v));
+        };
+        $('.rs').onclick = () => { selSite = {}; GM_setValue(SELK, {}); for (const k of Object.keys(SEL_NAMES)) inp(k).value = ''; $('.ss').textContent = 'сброшено: общие правила'; };
+      }
+    }
+
     // ---------- вкладка «машина»: состояние, /home (IndexedDB этого сайта), загрузка, zip, консоль ----------
     let mFilesAt = 0;
     async function mFiles(box) {
@@ -1270,6 +1347,7 @@ os.listdir('.')</textarea><button class="run">выполнить Python</button>
   \`!выражение\` — вычисление, результат сохраняется как prep__<таблица>__<номер> (номер считается с 1 по успешным вычислениям);
   \`!?выражение\` — проверка, должна вернуть True.
 - В слоте одно выражение, без return и import.
+- Можно ждать промисы браузера: \`!def async имя(аргументы)\` и await в слотах, например \`!(await js.fetch(url)).status\`.
 
 ПРИМЕР (рабочий):
 !init: TIMEOUT=5
@@ -1319,13 +1397,15 @@ os.listdir('.')</textarea><button class="run">выполнить Python</button>
       tl.sentAt = Date.now(); tl.lastCap = CAPS.length ? CAPS[CAPS.length - 1].id : 0;
       pressSend(el); tlSay('дальше: отправлено, жду ответ');
     }
+    // Поток ответа на наше сообщение: все потоки, начатые после отправки. Пока хоть один идёт — ждём конца.
+    // Из законченных берём тот, где больше текста (рядом бывают служебные запросы: заголовок чата, счётчики).
+    function tlStreams() { return CAPS.filter((c) => c.id > tl.lastCap && c.t0 + 1000 >= tl.sentAt); }
     function tlStreamReply() {
-      for (let i = CAPS.length - 1; i >= 0; i--) {
-        const c = CAPS[i];
-        if (c.id <= tl.lastCap || !c.done || c.t0 + 1000 < tl.sentAt) continue;
-        if ((c.text || '').trim()) return c;
-      }
-      return null;
+      const cs = tlStreams();
+      if (!cs.length || cs.some((c) => !c.done)) return null;
+      const good = cs.filter((c) => (c.status || 200) < 400 && (c.text || '').trim());
+      if (!good.length) return null;
+      return good.sort((x, y) => y.text.length - x.text.length)[0];
     }
     function tlKick(ms) {
       if (!tl.on || tl.timer) return;
@@ -1333,17 +1413,30 @@ os.listdir('.')</textarea><button class="run">выполнить Python</button>
     }
     function tlTick() {
       if (!tl.on || tl.busy || tl.limit) return;
+      const cs = tlStreams();
+      const live = cs.find((c) => !c.done);
+      if (live) { tlSay(`жду конца ответа: поток #${live.id} идёт, ${assemble(live).text.length} симв.`); return; }
       const c = tlStreamReply();
-      if (c) { tl.lastCap = c.id; return tlStep(c.text, `поток #${c.id}`); }
-      if (CAPS.length) return;                       // сайт отдаёт ответы потоком: ждём поток, а не разметку
+      if (c) { tl.lastCap = Math.max(...cs.map((x) => x.id)); return tlStep(c.text, `поток #${c.id}`); }
+      const bad = cs.find((x) => (x.status || 0) >= 400);
+      if (bad) { tl.lastCap = Math.max(...cs.map((x) => x.id)); tlStop(`сайт ответил ${bad.status} на запрос модели (${shortUrl(bad.url)}): ${cut((bad.text || '').trim(), 120)}`); return; }
+      if (CAPS.length) { if (Date.now() - tl.sentAt > 1500) tlSay('жду ответ модели (потока после отправки ещё нет)'); return; }
       const el = lastOfSel(SELX.assistant);
-      if (!el || Date.now() - tl.sentAt < 1500) return;
+      if (!el || Date.now() - tl.sentAt < 1500) { tlSay('жду ответ модели'); return; }
       const now = hhash(el.textContent || '');
-      if (generating()) { tl.seen = ''; tlKick(); return; }
-      if (now !== tl.seen) { tl.seen = now; tlKick(2000); return; }   // ответ мог ещё расти
+      if (generating()) { tl.seen = ''; tlSay('жду конца ответа (модель ещё пишет)'); tlKick(); return; }
+      if (now !== tl.seen) { tl.seen = now; tlSay('жду, пока ответ на экране перестанет меняться'); tlKick(2000); return; }   // ответ мог ещё расти
       if (now === tl.stepped) return;
       tl.stepped = now;
       viaCopy(copyBtnFor(el)).then((raw) => tlStep(raw || serialize(el), raw ? 'кнопка Copy сайта' : 'разметка экрана'));
+    }
+    // Ответ без документа: короткое напоминание формата модели (не больше двух подряд), потом ждём тебя.
+    const TL_REMIND = 'В твоём ответе нет документа ТВП, машине нечего выполнять. Напоминаю формат: весь документ одним блоком кода; !table: имя перед таблицей; слот — ячейка с кодом в обратных кавычках: `!выражение` или `!?проверка`; многострочное — в !def имя() без двоеточия. Если цель достигнута — напиши DONE и итог списком.';
+    function whyNoDoc(text) {
+      if (!fences(text).length && !/\|/.test(text)) return 'нет ни блока кода, ни таблицы';
+      if (/(^|\|)\s*!\??[^`|]+\|/m.test(text) && !/`!/.test(text)) return 'слоты без обратных кавычек';
+      if (!/!table:/.test(text)) return 'нет строки !table:';
+      return 'нет ни одного слота `!…` в таблице';
     }
     async function tlStep(text, how) {
       if (tl.busy) return;
@@ -1353,16 +1446,21 @@ os.listdir('.')</textarea><button class="run">выполнить Python</button>
         if (!docs.length && RAW_SLOT.test(text)) docs = [text];
         if (!docs.length) {
           if (/(^|\n)\s*\**DONE\b/.test(text)) { tl.steps = 0; tlStop('DONE: модель закончила, итог в чате'); return; }
-          tl.steps = 0; tlSay(`в ответе (${how}) нет документа ТВП: модель ждёт тебя — ответь в чате, петля продолжит`); return;
+          const why = whyNoDoc(text);
+          tl.reminds = (tl.reminds || 0) + 1;
+          if (tl.send && tl.reminds <= 2 && tlPaste(TL_REMIND, true)) { tlSay(`в ответе (${how}) нет документа ТВП: ${why} — отправил напоминание формата (${tl.reminds}/2)`); return; }
+          tl.steps = 0; tlSay(`в ответе (${how}) нет документа ТВП: ${why} — жду тебя: ответь в чате, петля продолжит`); return;
         }
+        tl.reminds = 0;
         const doc = docs[docs.length - 1], source = how;
-        tlSay(`шаг ${tl.steps + 1}: документ из ${how}, ${doc.length} симв., считаю…`);
-        const r = await request('tvp', doc, () => {});
-        if (!r.ok) { tlStop('💥 ' + r.error); return; }
+        tlSay(`шаг ${tl.steps + 1}: документ из ${how}, ${doc.length} симв., прогон…`);
+        const r = await request('tvp', doc, (x) => tlSay(`шаг ${tl.steps + 1}: ${x}`));
+        if (!r.ok) { tlStop('прогон не удался: ' + r.error); return; }
         const rep = fullReport(r.result, source, doc);
         tl.last = rep; tl.steps++;
         const hitLimit = tl.steps >= TL_MAX;
-        if (!tlPaste(rep, tl.send && !hitLimit)) { tlStop(); return; }
+        tlSay(`шаг ${tl.steps}: отправляю результат…`);
+        if (!tlPaste(rep, tl.send && !hitLimit)) { tlStop('не нашлось поле ввода, чтобы отдать результат'); return; }
         const total = (r.result.summary.match(/total: [^\n]*/) || [''])[0];
         if (hitLimit) { tl.limit = true; tlSay(`${TL_MAX} шагов подряд: результат (${total}) в поле ввода, «дальше» отправит`); }
         else tlSay(`шаг ${tl.steps}: ${total}${tl.send ? ', отправлено, жду ответ' : ', результат в поле ввода: отправь'}`);
@@ -1445,7 +1543,7 @@ os.listdir('.')</textarea><button class="run">выполнить Python</button>
     function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
     // для тестов
     if (window.__TAMPEROS_TEST__) window.__tamperos_k = {K, kStart, kCall, request};
-    if (window.__TAMPEROS_TEST__) window.__tamperos_tl = {tl, tlStart, tlStop, tlGoOn, TL_PROMPT, inputsText};
+    if (window.__TAMPEROS_TEST__) window.__tamperos_tl = {tl, tlStart, tlStop, tlGoOn, TL_PROMPT, inputsText, sel, selSrc, inputBox, sendBtn};
     if (window.__TAMPEROS_TEST__) window.__tamperos_hx = {state: () => ({hxLoop, hxBusy, hxStatus, hxLastObs, hx}), hxNew, hxStep, setLoop: (v) => { hxLoop = v; }};
     if (window.__TAMPEROS_TEST__) window.__tamperos = {serialize, clusters, rootOf, markers, diagText, pageText, streamText, showPanel, startRec, stopRec, CAPS, pick, renderWin, toggleWin, getWin: () => win, wstate: () => wstate};
   }
