@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ТамперОС
 // @namespace    tamperos
-// @version      0.4.2
+// @version      0.4.3
 // @description  Харнесс в браузере: своя машина (Pyodide) прямо на странице чата; находит ТВП в ответах, гоняет и петлёй отдаёт результат модели.
 // @match        *://*/*
 // @noframes
@@ -428,7 +428,8 @@
     const BLOCK = /^(P|DIV|LI|UL|OL|H[1-6]|BLOCKQUOTE|SECTION|ARTICLE|HEADER|FOOTER|DL|DT|DD|FIGURE)$/;
     function cellText(td) {
       const c = [...td.querySelectorAll('code')].find((x) => x.textContent.trim().startsWith('!'));
-      return c ? '`' + c.textContent.trim() + '`' : td.textContent.replace(/\s+/g, ' ').trim();
+      // | внутри отрендеренной ячейки — обратно в \| (так его пишут в markdown, так его читает раннер)
+      return (c ? '`' + c.textContent.trim() + '`' : td.textContent.replace(/\s+/g, ' ').trim()).replace(/\\?\|/g, '\\|');
     }
     function serialize(root) {
       if (root.tagName === 'PRE') return codeOf(root).textContent;   // блок кода: исходный markdown как есть
@@ -1451,7 +1452,7 @@ os.listdir('.')</textarea><button class="run">выполнить Python</button>
 - Таблица markdown. Слот — ячейка с кодом в обратных кавычках:
   \`!выражение\` — вычисление, результат сохраняется как prep__<таблица>__<номер> (номер считается с 1 по успешным вычислениям);
   \`!?выражение\` — проверка, должна вернуть True.
-- В слоте одно выражение, без return и import.
+- В слоте одно выражение, без return и import. Символ | внутри слота пиши как \\| (голый | разрезает ячейку — это ошибка разбора).
 - Можно ждать промисы браузера: \`!def async имя(аргументы)\` и await в слотах, например \`!(await js.fetch(url)).status\`.
 
 ПРИМЕР (рабочий):

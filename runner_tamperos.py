@@ -22,6 +22,9 @@ async def _ev(code_obj, ns):
     r = eval(code_obj, ns)
     if code_obj.co_flags & _CO_COROUTINE:
         r = await r
+    # слот вернул корутину или промис (async !def вызван без await) — ждём его тоже (ТамперОС 0.4.3)
+    while hasattr(r, "__await__") and not isinstance(r, type):
+        r = await r
     return r
 
 def _sig_start(timeout):
@@ -127,11 +130,16 @@ def parse_doc(text):
         if s.startswith("|"):
             if re.match(r"^\|[\s\-:|]*\|$", s):
                 i += 1; continue
-            cells = [c.strip() for c in s.strip().strip("|").split("|")]
+            # ТамперОС 0.4.3 (решение Владимира, вариант А): \| внутри ячейки — литерал |; голый |, разрезавший
+            # слот в обратных кавычках, — громкая ошибка разбора (раньше слот молча пропадал).
+            cells = [c.strip().replace("\x00", "|") for c in s.strip().replace("\\|", "\x00").strip("|").split("|")]
             slot = None
             for c in cells:
-                if c.startswith("`!") and c.endswith("`"):
+                if c.startswith("`!") and c.endswith("`") and len(c) > 2:
                     slot = c[1:-1]
+                    break
+                if c.startswith("`!") and c.count("`") % 2 == 1:
+                    items.append(("error", f"строка {i + 1} документа: слот разрезан символом | — внутри слота пиши \\|"))
                     break
             if slot is not None:
                 items.append(("slot", slot))
@@ -167,6 +175,9 @@ def run_doc(doc_text, persistent_journal=None):
 
 async def run_doc_async(doc_text, persistent_journal=None):
     items = parse_doc(doc_text)
+    errs = [it[1] for it in items if it[0] == "error"]
+    if errs:
+        return f"💥 разбор: {errs[0]}" + (f" (и ещё {len(errs) - 1})" if len(errs) > 1 else "") + "\n📊 total: 0/0\n(прогон не начат)", [], {}
     init_all = {}
     seen_body = False
     for it in items:
@@ -190,6 +201,11 @@ async def run_doc_async(doc_text, persistent_journal=None):
     if sys.platform == "emscripten":          # в браузере слоты видят js (await js.fetch(url) и т.п.)
         import js
         helpers["js"] = js
+    # ТамперОС 0.4.3: !def исполняются в общем неймспейсе документа — видят js, raises, друг друга,
+    # переменные !init и journal (в v0.6.1 у каждой !def был пустой свой ns).
+    shared = dict(helpers)
+    shared.update(init_all)
+    shared["journal"] = journal
     for it in items:
         if it[0] == "def":
             hdr = it[1]
@@ -197,9 +213,8 @@ async def run_doc_async(doc_text, persistent_journal=None):
             if is_async:
                 hdr = hdr[6:].strip()
             src = ("async def " if is_async else "def ") + hdr + ":\n" + "\n".join(it[2])
-            ns = {}
-            exec(src, ns)
-            helpers[hdr.split("(")[0].strip()] = ns[hdr.split("(")[0].strip()]
+            exec(src, shared)
+            helpers[hdr.split("(")[0].strip()] = shared[hdr.split("(")[0].strip()]
     base = dict(helpers)
     for k, v in init_all.items():
         base[k] = v

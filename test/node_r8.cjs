@@ -49,6 +49,9 @@ function spawn(interrupt) {
   // await в слотах и async !def (решение Владимира в 0.4.1): ждём промис браузера и корутину
   const aw = await m.call({ k: 'tvp', doc: '!def async twice(x)\n    import asyncio\n    await asyncio.sleep(0.01)\n    return 2 * x\n!table: a\n| 1 | `!await twice(21)` |\n| 2 | `!?prep__a__1 == 42` |\n| 3 | `!(await js.Promise.resolve(7))` |\n' });
   check(aw.k === 'done' && /total: 3\/3/.test(aw.summary), 'await в слотах и !def async: ' + JSON.stringify(aw.summary || aw.error || aw));
+  // 0.4.3: !def видят js, raises, друг друга и !init; корутина без await ждётся сама
+  const sh = await m.call({ k: 'tvp', doc: '!init: K=5\n!def plat()\n    return js.navigator is not None or True\n!def plusk(x)\n    return x + K\n!def twice(x)\n    return 2 * plusk(x)\n!def async later(x)\n    return x * 3\n!table: s\n| 1 | `!?plat()` |\n| 2 | `!?twice(1) == 12` |\n| 3 | `!?raises(lambda: plusk(None))` |\n| 4 | `!later(7)` |\n| 5 | `!?prep__s__1 == 21` |\n| 6 | `!js.Promise.resolve(9)` |\n| 7 | `!?prep__s__2 == 9` |\n' });
+  check(sh.k === 'done' && /total: 7\/7/.test(sh.summary), '!def видят js, init, друг друга; корутина и промис без await ждутся: ' + JSON.stringify(sh.summary || sh.error || sh));
   await m.call({ k: 'put', files: [{ path: 'proj/a.txt', data: new TextEncoder().encode('hello').buffer }] });
   const ls = await m.call({ k: 'ls' }); check(JSON.stringify(ls.files) === '[["proj/a.txt",5]]', '/home: put + ls ' + JSON.stringify(ls.files));
   const z = await m.call({ k: 'zip' }); check(z.data && z.data.byteLength > 20, 'zip /home: ' + (z.data && z.data.byteLength) + ' байт');

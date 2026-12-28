@@ -259,18 +259,22 @@ async function siteSelectors(ok) {
   return ok && c1 && c2 && c3;
 }
 async function lazyKernel(ok) {
-  const P = tab('quiet', 'https://quiet.example/', '<!doctype html><body><p>обычный сайт</p><pre><code>!table: t\n| 1 | `!?1 == 1` |</code></pre></body>');
+  const P = tab('quiet', 'https://quiet.example/', '<!doctype html><body><p>обычный сайт</p><pre><code>!table: t\n| 1 | `!?1 == 1` |</code></pre><div class="ans"><p>!table: pipes</p><table><tr><th>#</th><th>слот</th></tr><tr><td>1</td><td><code>!?"a|b".split("|") == ["a", "b"]</code></td></tr></table></div></body>');
   P.__TAMPEROS_TEST__ = true;
   runUserscript(P, USER);
   await new Promise((r) => setTimeout(r, 2500));
-  const c1 = P.__workers === 0 && runBoxes(P.document).length === 1;
+  const c1 = P.__workers === 0 && runBoxes(P.document).length === 2;
   console.log((c1 ? 'OK   ' : 'FAIL ') + `страница с документом, но без прогона: воркеров ${P.__workers} (машина не грузится зря), кнопка ▶ стоит`);
   runBoxes(P.document)[0].shadowRoot.querySelector('.go').click();
   let st = '';
   for (let i = 0; i < 80 && !/total/.test(st); i++) { await new Promise((r) => setTimeout(r, 500)); st = runBoxes(P.document)[0].shadowRoot.querySelector('.sum').textContent; }
   const c2 = /total: 1\/1/.test(st) && P.__workers === 1;
+  const pt = P.__tamperos.serialize(P.document.querySelector('.ans'));
+  const pr = await P.__tamperos_k.request('tvp', pt, () => {});
+  const c3 = /\\\|b"\.split\("\\\|"\)/.test(pt) && pr.ok && /total: 1\/1/.test(pr.result.summary);
+  console.log((c3 ? 'OK   ' : 'FAIL ') + 'отрендеренная таблица с | в слоте: мост вернул \\|, раннер посчитал: ' + (pr.ok ? pr.result.summary.split('\n').pop() : pr.error));
   console.log((c2 ? 'OK   ' : 'FAIL ') + `▶ поднял машину на этой же странице (воркеров ${P.__workers}): ${st.split('\n').find((l) => /total/.test(l))}`);
-  return ok && c1 && c2;
+  return ok && c1 && c2 && c3;
 }
 
 // Сайт, который теряет куски потока при показе (как oxalpha): ответ приходит SSE-потоком через fetch,
