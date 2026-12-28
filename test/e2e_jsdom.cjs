@@ -258,6 +258,25 @@ async function siteSelectors(ok) {
   console.log((c3 ? 'OK   ' : 'FAIL ') + 'со своими селекторами найдены поле, кнопка и 2 ответа модели:\n' + diag.split('\n').map((x) => '    ' + x).join('\n'));
   return ok && c1 && c2 && c3;
 }
+// 0.4.4: окно — размер запоминается, вкладки переносятся, окно за краем экрана возвращается в видимую область, «□» разворачивает.
+async function winGeom(ok) {
+  store.set('tos.win.geo.example', { x: 5000, y: 3000, w: 700, h: 400, collapsed: false, hidden: false, tab: 'loop', opened: true });
+  const G = tab('geo', 'https://geo.example/', '<!doctype html><body></body>');
+  G.__TAMPEROS_TEST__ = true; G.innerWidth = 1280; G.innerHeight = 800;
+  runUserscript(G, USER);
+  G.__tamperos.toggleWin(); G.__tamperos.toggleWin();
+  const w = G.__tamperos.getWin(), wb = w.shadowRoot.querySelector('.w');
+  const css = w.shadowRoot.querySelector('style').textContent;
+  const x = parseInt(w.style.left, 10), y = parseInt(w.style.top, 10);
+  const c1 = x <= 1280 - 120 && y <= 800 - 30 && wb.style.width === '700px' && wb.style.height === '400px' && /resize:both/.test(css) && /\.tabs\{[^}]*flex-wrap:wrap/.test(css);
+  console.log((c1 ? 'OK   ' : 'FAIL ') + `окно: из-за края экрана вернулось в (${x}, ${y}), размер ${wb.style.width}×${wb.style.height} из памяти сайта, тянется за угол, вкладки переносятся`);
+  w.shadowRoot.querySelector('.mx').click();
+  const c2 = wb.style.width === '98vw' && G.__tamperos.wstate().max === true;
+  w.shadowRoot.querySelector('.mx').click();
+  const c3 = wb.style.width === '700px' && !G.__tamperos.wstate().max;
+  console.log((c2 && c3 ? 'OK   ' : 'FAIL ') + '«□» разворачивает окно и возвращает обычный размер');
+  return ok && c1 && c2 && c3;
+}
 async function lazyKernel(ok) {
   const P = tab('quiet', 'https://quiet.example/', '<!doctype html><body><p>обычный сайт</p><pre><code>!table: t\n| 1 | `!?1 == 1` |</code></pre><div class="ans"><p>!table: pipes</p><table><tr><th>#</th><th>слот</th></tr><tr><td>1</td><td><code>!?"a|b".split("|") == ["a", "b"]</code></td></tr></table></div></body>');
   P.__TAMPEROS_TEST__ = true;
@@ -459,6 +478,7 @@ async function lossySite(ok) {
       ok = (await tvpFinal(ok));
       ok = (await lazyKernel(ok));
       ok = (await siteSelectors(ok));
+      ok = (await winGeom(ok));
       console.log(ok ? 'E2E OK' : 'E2E FAIL');
       process.exit(ok ? 0 : 1);
     }

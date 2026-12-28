@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ТамперОС
 // @namespace    tamperos
-// @version      0.4.3
+// @version      0.4.4
 // @description  Харнесс в браузере: своя машина (Pyodide) прямо на странице чата; находит ТВП в ответах, гоняет и петлёй отдаёт результат модели.
 // @match        *://*/*
 // @noframes
@@ -885,6 +885,7 @@
     // из потоков и со страницы с кнопкой ▶ (прогон не зависит от того, нашлась ли кнопка в DOM), журнал.
     // Само появляется, только когда пойман поток или найден документ, чтобы не мешать на обычных сайтах.
     const WKEY = 'tos.win.' + location.host;
+    let winGeom = () => {};
     let win = null, wstate = Object.assign({x: null, y: 80, collapsed: false, hidden: false, tab: 'loop', opened: false}, GM_getValue(WKEY, {}));
     const saveW = () => GM_setValue(WKEY, wstate);
     const docBoxes = new Map();   // ключ документа → коробка прогона в окне
@@ -905,39 +906,63 @@
       if (!force && wstate.hidden) return null;
       win = document.createElement('div');
       win.className = 'tos-box';
-      const x = wstate.x == null ? Math.max(0, innerWidth - 470) : wstate.x;
-      win.style.cssText = `all:initial;position:fixed;z-index:2147483647;left:${x}px;top:${wstate.y}px;`;
+      win.style.cssText = 'all:initial;position:fixed;z-index:2147483647;';
       const sh = win.attachShadow({mode: 'open'});
       sh.innerHTML = `<style>
-        .w{font:12px/1.4 ui-monospace,Menlo,Consolas,monospace;width:450px;max-width:95vw;background:#fff;color:#111;border:2px solid #6a6;border-radius:8px;box-shadow:0 4px 20px #0006;overflow:hidden}
+        .w{font:12px/1.4 ui-monospace,Menlo,Consolas,monospace;box-sizing:border-box;width:450px;min-width:260px;min-height:60px;max-width:100vw;max-height:100vh;background:#fff;color:#111;border:2px solid #6a6;border-radius:8px;box-shadow:0 4px 20px #0006;overflow:hidden;resize:both;display:flex;flex-direction:column}
+        .w.col{resize:horizontal;min-height:0;height:auto!important}
         @media (prefers-color-scheme: dark){.w{background:#111;color:#cfc}}
         .hd{cursor:grab;background:#6a6;color:#fff;padding:3px 6px;display:flex;gap:6px;align-items:center;user-select:none;touch-action:none}
         .hd .v{font-size:15px;font-weight:bold}
         .hd .t{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
         .hd button{font:inherit;cursor:pointer;background:#fff3;color:#fff;border:0;border-radius:3px;padding:0 6px}
-        .tabs{display:flex;gap:4px;padding:4px 6px;border-bottom:1px solid #8884}
+        .main{flex:1;display:flex;flex-direction:column;min-height:0}
+        .tabs{display:flex;flex-wrap:wrap;gap:4px;padding:4px 6px;border-bottom:1px solid #8884}
         .tabs button{font:inherit;cursor:pointer}
         .tabs button.on{font-weight:bold;text-decoration:underline}
-        .bd{max-height:60vh;overflow:auto;padding:4px 6px}
+        .bd{flex:1;min-height:0;overflow:auto;padding:4px 6px}
         .it{border-bottom:1px dashed #8886;padding:4px 0}
         .it pre{white-space:pre-wrap;margin:2px 0;max-height:12em;overflow:auto;opacity:.85}
         .muted{opacity:.6}
-      </style><div class="w"><div class="hd"><span class="v"></span><span class="t">ТамперОС</span><button class="min" title="свернуть">_</button><button class="cls" title="спрятать (вернуть: меню Tampermonkey → ТамперОС: окно)">×</button></div>
+      </style><div class="w"><div class="hd"><span class="v"></span><span class="t">ТамперОС</span><button class="mx" title="развернуть / обычный размер">□</button><button class="min" title="свернуть">_</button><button class="cls" title="спрятать (вернуть: меню Tampermonkey → ТамперОС: окно)">×</button></div>
         <div class="main"><div class="tabs"><button data-t="loop">ТВП-петля</button><button data-t="streams">потоки</button><button data-t="docs">документы ТВП</button><button data-t="hx">hx v3</button><button data-t="machine">машина</button><button data-t="site">сайт</button><button data-t="sess">сессии</button><button data-t="log">журнал</button><button class="rep">отчёты…</button></div>
         <div class="bd"><div class="p loop"></div><div class="p streams"></div><div class="p docs"></div><div class="p hx"></div><div class="p machine"></div><div class="p site"></div><div class="p sess"></div><pre class="p log"></pre></div></div></div>`;
       document.documentElement.appendChild(win);
-      const $ = (c) => sh.querySelector(c), hd = $('.hd');
+      const $ = (c) => sh.querySelector(c), hd = $('.hd'), wb = $('.w');
+      // Размер: тянуть за правый нижний угол (resize), запоминается для сайта вместе с позицией. Окно всегда
+      // возвращается в видимую область (после смены размера экрана тоже). «□» — развернуть почти на весь экран.
+      winGeom = () => {
+        if (wstate.max) { win.style.left = '1vw'; win.style.top = '1vh'; wb.style.width = '98vw'; wb.style.height = '96vh'; wb.classList.remove('col'); return; }
+        const w = Math.min(Math.max(wstate.w || 450, 260), innerWidth), h = wstate.h ? Math.min(Math.max(wstate.h, 120), innerHeight) : null;
+        wb.style.width = w + 'px'; wb.style.height = h && !wstate.collapsed ? h + 'px' : (wstate.collapsed ? '' : Math.min(innerHeight * 0.7, 520) + 'px');
+        wb.classList.toggle('col', !!wstate.collapsed);
+        const x = wstate.x == null ? innerWidth - w - 20 : wstate.x;
+        const hh = wstate.collapsed ? 30 : (h || Math.min(innerHeight * 0.7, 520));
+        wstate.x = Math.min(Math.max(0, x), Math.max(0, innerWidth - w));          // при старте окно видно целиком
+        wstate.y = Math.min(Math.max(0, wstate.y || 0), Math.max(0, innerHeight - hh));
+        win.style.left = wstate.x + 'px'; win.style.top = wstate.y + 'px';
+      };
+      winGeom();
+      addEventListener('resize', () => { if (win && win.isConnected) winGeom(); });
+      let rsT = null;
+      if (typeof ResizeObserver === 'function') new ResizeObserver(() => {
+        if (wstate.max || wstate.collapsed) return;
+        clearTimeout(rsT);
+        rsT = setTimeout(() => { const r = wb.getBoundingClientRect(); if (r.width && r.height) { wstate.w = Math.round(r.width); wstate.h = Math.round(r.height); saveW(); } }, 400);
+      }).observe(wb);
+      $('.mx').onclick = () => { wstate.max = !wstate.max; saveW(); winGeom(); renderWin(); };
       let grab = null;
       hd.addEventListener('pointerdown', (e) => { if (e.target.tagName === 'BUTTON') return; const r = win.getBoundingClientRect(); grab = [e.clientX - r.left, e.clientY - r.top]; hd.setPointerCapture(e.pointerId); e.preventDefault(); });
       hd.addEventListener('pointermove', (e) => {
         if (!grab) return;
-        wstate.x = Math.min(Math.max(0, e.clientX - grab[0]), innerWidth - 60);
-        wstate.y = Math.min(Math.max(0, e.clientY - grab[1]), innerHeight - 24);
+        if (wstate.max) { wstate.max = false; winGeom(); }
+        wstate.x = Math.min(Math.max(0, e.clientX - grab[0]), innerWidth - 120);
+        wstate.y = Math.min(Math.max(0, e.clientY - grab[1]), innerHeight - 30);
         win.style.left = wstate.x + 'px'; win.style.top = wstate.y + 'px';
       });
       const drop = () => { if (grab) { grab = null; saveW(); } };
       hd.addEventListener('pointerup', drop); hd.addEventListener('pointercancel', drop);
-      $('.min').onclick = () => { wstate.collapsed = !wstate.collapsed; saveW(); renderWin(); };
+      $('.min').onclick = () => { wstate.collapsed = !wstate.collapsed; if (wstate.collapsed) wstate.max = false; saveW(); winGeom(); renderWin(); };
       $('.v').title = 'версия скрипта ТамперОС';
       $('.cls').onclick = () => { wstate.hidden = true; saveW(); win.style.display = 'none'; };
       sh.querySelectorAll('.tabs button[data-t]').forEach((b) => { b.onclick = () => { wstate.tab = b.dataset.t; saveW(); renderWin(); }; });
