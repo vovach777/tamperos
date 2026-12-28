@@ -47,6 +47,47 @@ function tab(name, url, html) {
   return w;
 }
 
+// Сайт, который теряет куски потока при показе (как oxalpha): ответ приходит SSE-потоком через fetch,
+// фронт рисует его в <pre>, но выбрасывает каждый 7-й кусок. Мост должен взять документ из перехвата.
+async function lossySite(ok) {
+  const r8 = fs.readFileSync(path.join(docsDir, 'r8_mandatory.md'), 'utf8');
+  const md = 'Вот документ:\n\n```text\n' + r8 + '\n```\n';
+  const pieces = []; for (let i = 0; i < md.length; i += 37) pieces.push(md.slice(i, i + 37));
+  store.set('tos.auto', { 'chat.example': true, 'lossy.example': true });
+  const Z = tab('lossy', 'https://lossy.example/chat', '<!doctype html><body><div class="messages"></div></body>');
+  Z.__TAMPEROS_TEST__ = true;
+  Z.TextDecoder = TextDecoder;
+  Z.fetch = async (url) => {
+    const enc = new TextEncoder();
+    const body = new ReadableStream({ async start(ctl) {
+      for (const p of pieces) { ctl.enqueue(enc.encode('data: ' + JSON.stringify({ choices: [{ delta: { content: p } }] }) + '\n\n')); await new Promise((r) => setTimeout(r, 5)); }
+      ctl.enqueue(enc.encode('data: [DONE]\n\n')); ctl.close();
+    } });
+    return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  };
+  runUserscript(Z, USER);                            // мост ставит перехват fetch
+  // «фронт сайта»: читает поток сам и рисует его с потерями
+  const res = await Z.fetch('/api/chat', { method: 'POST' });
+  const rd = res.body.getReader(), dec = new TextDecoder(); let buf = '', shown = '', k = 0;
+  for (;;) { const { done, value } = await rd.read(); if (done) break; buf += dec.decode(value, { stream: true }); }
+  for (const l of buf.split('\n')) { if (!l.startsWith('data: ') || l === 'data: [DONE]') continue; const p = JSON.parse(l.slice(6)).choices[0].delta.content; if (++k % 7) shown += p; }
+  const fence = shown.match(/```text\n([\s\S]*?)(```|$)/);
+  const msg = Z.document.createElement('div'); msg.className = 'msg';
+  const pre = Z.document.createElement('pre'), code = Z.document.createElement('code'); code.textContent = fence ? fence[1] : shown;
+  pre.appendChild(code); msg.appendChild(pre); Z.document.querySelector('.messages').appendChild(msg);
+  const t = Z.__tamperos;
+  let sum = '';
+  for (let i = 0; i < 60 && !/total/.test(sum); i++) { await new Promise((r) => setTimeout(r, 500)); const b = Z.document.querySelector('.tos-box'); sum = b ? b.shadowRoot.querySelector('.sum').textContent : ''; }
+  console.log('--- сайт с потерями ---\n' + sum);
+  const c5 = /total: 14\/14/.test(sum) && /источник: перехват #1/.test(sum);
+  console.log((c5 ? 'OK   ' : 'FAIL ') + 'сайт теряет куски на экране, мост взял документ из перехваченного потока: 14/14');
+  const st = t.streamText();
+  console.log(st.split('\n').filter((l) => /^===|формат|разница|\[-/.test(l)).slice(0, 8).join('\n'));
+  const c6 = /формат: sse/.test(st) && /разница поток → экран, \d+ мест/.test(st) && /⟦0 \+\d+мс⟧/.test(st);
+  console.log((c6 ? 'OK   ' : 'FAIL ') + 'диагностика потока: сырой поток с границами кусков, sse, разница с экраном');
+  return ok && c5 && c6;
+}
+
 (async () => {
   // ---- вкладка-машина ----
   const mHtml = fs.readFileSync(path.join(machineDir, 'index.html'), 'utf8').replace(/<script src="[^"]+"><\/script>/g, '');
@@ -153,6 +194,7 @@ function tab(name, url, html) {
       console.log(rep.split('\n').slice(0, 12).join('\n'));
       const c4 = /div\.msg\.bot/.test(rep) && /блоков под общим предком, куда шли изменения: 2/.test(rep) && /«Продолжить»/.test(rep);
       console.log((c4 ? 'OK   ' : 'FAIL ') + 'запись изменений: поток, 2 блока, кнопка «Продолжить»'); ok = ok && c4;
+      ok = (await lossySite(ok));
       console.log(ok ? 'E2E OK' : 'E2E FAIL');
       process.exit(ok ? 0 : 1);
     }

@@ -1,11 +1,11 @@
 // ==UserScript==
 // @name         ТамперОС
 // @namespace    tamperos
-// @version      0.1.1
+// @version      0.1.2
 // @description  Харнесс в браузере: находит ТВП-таблицы в ответах любого чата и гоняет их на машине ТамперОС (Pyodide в отдельной вкладке).
 // @match        *://*/*
 // @noframes
-// @run-at       document-idle
+// @run-at       document-start
 // @grant        GM_setValue
 // @grant        GM_getValue
 // @grant        GM_deleteValue
@@ -37,8 +37,8 @@
 
   const machineUrl = GM_getValue('tos.machineUrl', DEFAULT_MACHINE);
   const here = location.origin + location.pathname;
-  const isMachine = !!document.querySelector('meta[name="tamperos-machine"]') &&
-    here.startsWith(machineUrl.replace(/[?#].*$/, ''));
+  const onMachineUrl = here.startsWith(machineUrl.replace(/[?#].*$/, ''));
+  let isMachine = false;   // окончательно решается, когда DOM готов (нужен <meta name="tamperos-machine">)
   const rid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 
   // Журнал диагностики: в консоль с префиксом [tamperos] и в кольцевой буфер этой вкладки.
@@ -55,8 +55,161 @@
     if (v) { GM_setValue('tos.machineUrl', v.trim()); alert('Сохранено. Обнови страницы, чтобы скрипт взял новый адрес.'); }
   });
 
-  L(`старт ${typeof GM_info !== 'undefined' ? 'v' + GM_info.script.version : ''} роль=${isMachine ? 'хост' : 'мост'} адрес машины=${machineUrl}`);
-  if (isMachine) host(); else bridge();
+  // ===================================================================== ПЕРЕХВАТ ПОТОКА
+  // Скрипт стартует на document-start, чтобы обернуть fetch/XHR/EventSource страницы раньше, чем сайт ими
+  // воспользуется. Обёртка ничего не меняет и не отправляет: запрос уходит как был, а мы читаем КЛОН ответа.
+  // Какие ответы читать: шаблон из настройки tos.capture (RegExp по адресу), иначе сами: text/event-stream,
+  // ndjson, или адрес похож на чат-API (/api/…chat|complet|generat|messages|stream…).
+  const CAPS = [], CAPS_MAX = 12, CAP_BYTES = 4 << 20;
+  const capRe = (() => { const v = GM_getValue('tos.capture', ''); try { return v ? new RegExp(v, 'i') : null; } catch (_) { return null; } })();
+  const AUTO_URL = /\/api\/|chat|complet|generat|messages|stream|conversation/i;
+  function wantCapture(url, ct) {
+    if (onMachineUrl) return false;
+    if (capRe) return capRe.test(url);
+    return /event-stream|ndjson|x-stream/i.test(ct || '') || (AUTO_URL.test(url || '') && !/\.(js|css|png|svg|ico|woff2?)(\?|$)/i.test(url || ''));
+  }
+  function newCap(kind, url, method) {
+    const c = {id: CAPS.length ? CAPS[CAPS.length - 1].id + 1 : 1, kind, url: String(url), method: method || 'GET', t0: Date.now(),
+      status: 0, ct: '', chunks: [], bytes: 0, done: false, error: null, cut: false};
+    CAPS.push(c); if (CAPS.length > CAPS_MAX) CAPS.shift();
+    return c;
+  }
+  function addChunk(c, text, bytes) {
+    if (c.bytes > CAP_BYTES) { c.cut = true; return; }
+    c.chunks.push({t: Date.now() - c.t0, text}); c.bytes += bytes != null ? bytes : text.length;
+  }
+  function finishCap(c, err) {
+    c.done = true; c.error = err ? String(err) : null; c.ms = Date.now() - c.t0;
+    const a = assemble(c); c.format = a.format; c.text = a.text;
+    L(`поток #${c.id} ${c.kind} ${c.method} ${shortUrl(c.url)}: ${c.status} ${c.ct || '?'}, ${c.chunks.length} кусков, ${c.bytes} байт, ${c.ms} мс, формат ${c.format}, текст ${c.text.length} симв.${c.error ? ', ошибка ' + c.error : ''}`);
+  }
+  const shortUrl = (u) => { try { const x = new URL(u, location.href); return x.host + x.pathname; } catch (_) { return String(u).slice(0, 80); } };
+  // Текст ответа из одного JSON-события: самые частые места, где API кладут кусок ответа.
+  function deltaOf(o) {
+    if (!o || typeof o !== 'object') return null;
+    const pick = [
+      () => o.choices && o.choices[0] && o.choices[0].delta && o.choices[0].delta.content,   // OpenAI-совместимые
+      () => o.choices && o.choices[0] && o.choices[0].text,
+      () => o.choices && o.choices[0] && o.choices[0].message && o.choices[0].message.content,
+      () => o.delta && (o.delta.text != null ? o.delta.text : o.delta.content),             // Anthropic и похожие
+      () => o.message && typeof o.message.content === 'string' ? o.message.content : null,  // ollama
+      () => o.response, () => o.token && (o.token.text != null ? o.token.text : o.token),
+      () => o.content, () => o.text, () => o.data && deltaOf(o.data),
+    ];
+    for (const f of pick) { try { const v = f(); if (typeof v === 'string') return v; } catch (_) {} }
+    return null;
+  }
+  // Сборка: SSE (строки data:), иначе NDJSON (по JSON на строку), иначе как есть.
+  function assemble(c) {
+    const raw = c.chunks.map((x) => x.text).join('');
+    const lines = raw.split(/\r?\n/);
+    const data = lines.filter((l) => l.startsWith('data:')).map((l) => l.slice(5).replace(/^ /, ''));
+    const fromJson = (arr) => {
+      let out = '', hits = 0, plain = 0;
+      for (const d of arr) {
+        if (!d || d === '[DONE]') continue;
+        let o; try { o = JSON.parse(d); } catch (_) { out += d; plain++; continue; }
+        const v = deltaOf(o); if (v != null) { out += v; hits++; }
+      }
+      return {out, hits, plain};
+    };
+    if (data.length) { const r = fromJson(data); return {format: `sse (${data.length} data:, json ${r.hits}, текст ${r.plain})`, text: r.out}; }
+    const nd = lines.filter((l) => /^\s*\{/.test(l));
+    if (nd.length && nd.length >= lines.filter((l) => l.trim()).length * 0.8) { const r = fromJson(nd); if (r.hits) return {format: `ndjson (${nd.length} строк, json ${r.hits})`, text: r.out}; }
+    try { const v = deltaOf(JSON.parse(raw)); if (v != null) return {format: 'json', text: v}; } catch (_) {}
+    return {format: 'сырой текст', text: raw};
+  }
+  function installCapture() {
+    if (onMachineUrl) return;
+    const W = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+    const how = [];
+    try {
+      const orig = W.fetch;
+      if (typeof orig === 'function' && !orig.__tos) {
+        const wrapped = function (input, init) {
+          const p = orig.apply(this, arguments);
+          try {
+            const url = typeof input === 'string' ? input : (input && input.url) || String(input);
+            const method = (init && init.method) || (input && input.method) || 'GET';
+            p.then((res) => {
+              try {
+                const ct = res.headers && res.headers.get('content-type') || '';
+                if (!wantCapture(res.url || url, ct) || !res.body) return;
+                const c = newCap('fetch', res.url || url, method); c.status = res.status; c.ct = ct;
+                const rd = res.clone().body.getReader(), dec = new TextDecoder();
+                const pump = () => rd.read().then(({done, value}) => {
+                  if (done) { addChunk(c, dec.decode(), 0); return finishCap(c); }
+                  addChunk(c, dec.decode(value, {stream: true}), value.byteLength); return pump();
+                }, (e) => finishCap(c, e));
+                pump();
+              } catch (e) { L('перехват fetch: ' + e); }
+            }, () => {});
+          } catch (_) {}
+          return p;
+        };
+        wrapped.__tos = true;
+        W.fetch = wrapped;
+        how.push('fetch');
+      }
+    } catch (e) { L('перехват fetch не встал: ' + e); }
+    try {
+      const X = W.XMLHttpRequest && W.XMLHttpRequest.prototype;
+      if (X && !X.open.__tos) {
+        const open = X.open, send = X.send;
+        X.open = function (m, u) { this.__tosM = m; this.__tosU = u; return open.apply(this, arguments); };
+        X.open.__tos = true;
+        X.send = function () {
+          try {
+            const xhr = this; let c = null, seen = 0;
+            const take = () => {
+              if (!c) {
+                const ct = xhr.getResponseHeader && xhr.getResponseHeader('content-type') || '';
+                if (!wantCapture(xhr.responseURL || xhr.__tosU, ct)) return;
+                c = newCap('xhr', xhr.responseURL || xhr.__tosU, xhr.__tosM); c.status = xhr.status; c.ct = ct;
+              }
+              if (xhr.responseType && xhr.responseType !== 'text') return;
+              const t = xhr.responseText || '';
+              if (t.length > seen) { addChunk(c, t.slice(seen)); seen = t.length; }
+            };
+            xhr.addEventListener('progress', take);
+            xhr.addEventListener('loadend', () => { take(); if (c) finishCap(c, xhr.status ? null : 'сеть'); });
+          } catch (_) {}
+          return send.apply(this, arguments);
+        };
+        how.push('XHR');
+      }
+    } catch (e) { L('перехват XHR не встал: ' + e); }
+    try {
+      const ES = W.EventSource;
+      if (ES && !ES.__tos) {
+        const Wrapped = function (url, opts) {
+          const es = new ES(url, opts);
+          try {
+            if (wantCapture(String(url), 'text/event-stream')) {
+              const c = newCap('eventsource', String(url), 'GET'); c.ct = 'text/event-stream';
+              es.addEventListener('message', (e) => addChunk(c, 'data: ' + e.data + '\n\n'));
+              es.addEventListener('error', () => { if (es.readyState === 2 && !c.done) finishCap(c); });
+            }
+          } catch (_) {}
+          return es;
+        };
+        Wrapped.prototype = ES.prototype; Wrapped.__tos = true;
+        ['CONNECTING', 'OPEN', 'CLOSED'].forEach((k) => { Wrapped[k] = ES[k]; });
+        W.EventSource = Wrapped;
+        how.push('EventSource');
+      }
+    } catch (e) { L('перехват EventSource не встал: ' + e); }
+    L(`перехват: ${how.join(', ') || 'ничего'}${capRe ? ', шаблон ' + capRe : ', авто'} (${typeof unsafeWindow !== 'undefined' ? 'unsafeWindow' : 'window'})`);
+  }
+
+  L(`старт ${typeof GM_info !== 'undefined' ? 'v' + GM_info.script.version : ''} адрес машины=${machineUrl}`);
+  installCapture();
+  const whenReady = (f) => (document.readyState === 'loading' ? document.addEventListener('DOMContentLoaded', f, {once: true}) : f());
+  whenReady(() => {
+    isMachine = onMachineUrl && !!document.querySelector('meta[name="tamperos-machine"]');
+    L(`роль=${isMachine ? 'хост' : 'мост'}`);
+    if (isMachine) host(); else bridge();
+  });
 
   // ===================================================================== ХОСТ
   function host() {
@@ -146,8 +299,9 @@
       const anchor = sel.getRangeAt(0).endContainer;
       const el = anchor.nodeType === 1 ? anchor : anchor.parentElement;
       const box = makeBox(el.closest('pre,table,p,div') || el);
-      q(box, '.go').onclick = () => run(box, doc);
-      run(box, doc);
+      const picked = {doc, source: 'выделение'};
+      q(box, '.go').onclick = () => run(box, picked);
+      run(box, picked);
     });
     GM_registerMenuCommand(`ТВП: авто-прогон на ${location.host} (${isAuto() ? 'вкл → выкл' : 'выкл → вкл'})`, () => {
       const a = autoSites();
@@ -158,6 +312,11 @@
     GM_registerMenuCommand('ТамперОС: открыть машину', () => GM_openInTab(machineUrl, {active: true}));
     GM_registerMenuCommand('ТамперОС: диагностика', () => showPanel('diag'));
     GM_registerMenuCommand('ТамперОС: анализ страницы', () => showPanel('page'));
+    GM_registerMenuCommand('ТамперОС: поток ответов (перехват)', () => showPanel('stream'));
+    GM_registerMenuCommand('ТамперОС: шаблон адреса перехвата…', () => {
+      const v = prompt('RegExp адреса, чьи ответы читать (пусто — авто: event-stream, ndjson, адрес чат-API)', GM_getValue('tos.capture', ''));
+      if (v !== null) { GM_setValue('tos.capture', v.trim()); alert('Сохранено. Обнови страницу.'); }
+    });
     GM_registerMenuCommand('ТамперОС: запись изменений страницы', () => { showPanel('diag'); startRec(); });
 
     // ---------- канал ----------
@@ -328,6 +487,39 @@
       return lines.join('\n').replace(/\n{3,}/g, '\n\n');
     }
 
+    // ---------- документ из перехваченного потока ----------
+    // Если сайт теряет куски при показе, а в потоке ответа они есть, берём документ из потока.
+    const words = (x) => x.match(/[\p{L}\p{N}_]{2,}/gu) || [];
+    function alike(src, seen) {               // доля слов с экрана, которые есть в потоке (как alike в hx)
+      const w = words(seen).slice(0, 600); if (!w.length) return 0;
+      const bag = new Set(words(src)); return w.filter((x) => bag.has(x)).length / w.length;
+    }
+    function fences(md) {
+      const out = []; const re = /```[^\n]*\n([\s\S]*?)(?:```|$)/g; let m;
+      while ((m = re.exec(md))) out.push(m[1].replace(/\n$/, ''));
+      return out;
+    }
+    // {doc, source, cap, score} — лучший кандидат из потоков, или null
+    function fromStream(root, seen) {
+      let best = null;
+      for (let i = CAPS.length - 1; i >= 0; i--) {
+        const c = CAPS[i]; if (!c.text) continue;
+        const cands = root.tagName === 'PRE' ? fences(c.text).filter((f) => RAW_SLOT.test(f)) : [c.text];
+        for (const f of cands) {
+          const sc = alike(f, seen);
+          if (!best || sc > best.score) best = {doc: f, cap: c, score: sc};
+        }
+      }
+      if (!best || best.score < 0.6) return null;
+      best.source = `перехват #${best.cap.id} ${shortUrl(best.cap.url)}${best.cap.done ? '' : ' (поток ещё идёт)'}, совпадение со словами на экране ${Math.round(best.score * 100)}%`;
+      return best;
+    }
+    function pick(root, seen) {
+      const s = fromStream(root, seen);
+      if (s) return {doc: s.doc, source: s.source};
+      return {doc: seen, source: CAPS.length ? 'DOM (в перехваченных потоках этого документа нет)' : 'DOM (потоков не перехвачено)'};
+    }
+
     // ---------- коробка с результатом ----------
     function makeBox(after) {
       const box = document.createElement('div');
@@ -350,16 +542,18 @@
     }
     const q = (box, s) => box.shadowRoot.querySelector(s);
 
-    async function run(box, doc) {
+    async function run(box, picked) {
+      const {doc, source} = typeof picked === 'string' ? {doc: picked, source: 'DOM'} : picked;
+      L(`прогон ТВП: источник ${source}`);
       const say = (s) => { q(box, '.st').textContent = s; };
       q(box, '.go').disabled = true;
       say('отправляю…');
-      q(box, '.sent').textContent = doc; q(box, '.sentd').hidden = false;
+      q(box, '.sent').textContent = `[источник: ${source}]\n` + doc; q(box, '.sentd').hidden = false;
       const r = await request('tvp', doc, say);
       q(box, '.go').disabled = false;
       if (!r.ok) { say(''); q(box, '.sum').textContent = '💥 ' + r.error; return; }
       say(`готово, ${new Date().toLocaleTimeString()}`);
-      q(box, '.sum').textContent = r.result.summary;
+      q(box, '.sum').textContent = r.result.summary + `\nисточник: ${source}`;
       const rows = r.result.results || [];
       const det = q(box, 'details');
       det.hidden = !rows.length;
@@ -378,6 +572,7 @@
         `адрес машины: ${machineUrl}`,
         `пульс: ${hb ? `host=${hb.host} state=${hb.state} возраст=${now - hb.t} мс (${alive() ? 'живой' : 'старый'})` : 'нет'}`,
         `авто-прогон здесь: ${isAuto() ? 'вкл' : 'выкл'}`,
+        `перехват: ${capRe ? 'шаблон ' + capRe : 'авто'}; потоков поймано ${CAPS.length}${CAPS.length ? ': ' + CAPS.map((c) => `#${c.id} ${shortUrl(c.url)} ${c.done ? c.bytes + ' байт' : 'идёт'}`).join(', ') : ''}`,
         keys ? `ключи хранилища: ${keys.join(', ')}` : '',
         '', '— журнал этой вкладки —', ...LOG,
       ].filter((x) => x !== '').join('\n');
@@ -480,6 +675,53 @@
       tree(chat, 0);
       return out.join('\n');
     }
+    // Разница по словам между потоком и экраном (LCS): [-…-] есть в потоке, нет на экране; {+…+} наоборот.
+    function wordDiff(a, b) {
+      const A = a.split(/\s+/).filter(Boolean).slice(0, 1500), B = b.split(/\s+/).filter(Boolean).slice(0, 1500);
+      const n = A.length, m = B.length, D = new Uint16Array((n + 1) * (m + 1));
+      for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--)
+        D[i * (m + 1) + j] = A[i] === B[j] ? D[(i + 1) * (m + 1) + j + 1] + 1 : Math.max(D[(i + 1) * (m + 1) + j], D[i * (m + 1) + j + 1]);
+      const ops = []; let i = 0, j = 0;
+      while (i < n || j < m) {
+        if (i < n && j < m && A[i] === B[j]) { ops.push(['=', A[i]]); i++; j++; }
+        else if (j >= m || (i < n && D[(i + 1) * (m + 1) + j] >= D[i * (m + 1) + j + 1])) { ops.push(['-', A[i]]); i++; }
+        else { ops.push(['+', B[j]]); j++; }
+      }
+      const out = []; let k = 0;
+      while (k < ops.length) {
+        if (ops[k][0] === '=') { k++; continue; }
+        const from = Math.max(0, k - 3); let e = k; while (e < ops.length && ops[e][0] !== '=') e++;
+        const ctx = (x, y) => ops.slice(x, y).map((o) => o[1]).join(' ');
+        const del = ops.slice(k, e).filter((o) => o[0] === '-').map((o) => o[1]).join(' ');
+        const add = ops.slice(k, e).filter((o) => o[0] === '+').map((o) => o[1]).join(' ');
+        out.push(`  …${ctx(from, k)} ${del ? '[-' + del + '-]' : ''}${add ? '{+' + add + '+}' : ''} ${ctx(e, Math.min(ops.length, e + 3))}…`);
+        k = e;
+      }
+      return out;
+    }
+    function streamText() {
+      const out = [`ТамперОС поток ответов · ${new Date().toISOString()} · ${location.origin + location.pathname}`,
+        `перехват: ${capRe ? 'шаблон ' + capRe : 'авто (event-stream, ndjson или адрес чат-API)'}; поймано потоков: ${CAPS.length}`];
+      for (const c of CAPS.slice().reverse().slice(0, 5)) {
+        out.push('', `=== поток #${c.id}: ${c.kind} ${c.method} ${shortUrl(c.url)} · ${c.status} ${c.ct || '?'} · ${c.chunks.length} кусков, ${c.bytes} байт, ${c.done ? c.ms + ' мс' : 'ещё идёт'}${c.cut ? ', обрезан' : ''}${c.error ? ', ошибка ' + c.error : ''}`);
+        if (!c.text && c.done === false) { const a = assemble(c); c.format = a.format; c.text = a.text; }
+        out.push(`формат: ${c.format || '?'}`);
+        const raw = c.chunks.map((x, i) => `⟦${i} +${x.t}мс⟧${x.text}`).join('');
+        out.push(`--- сырой поток с границами кусков (${raw.length} симв.) ---`, cut(raw, 15000));
+        out.push(`--- собранный текст (${(c.text || '').length} симв.) ---`, cut(c.text || '', 8000));
+      }
+      const cs = clusters();
+      cs.forEach((cl, i) => {
+        const root = rootOf(cl, cs), seen = root.tagName === 'PRE' ? vis(codeOf(root)) : vis(root);
+        const s = fromStream(root, seen);
+        out.push('', `=== документ ${i + 1} на экране (${seen.length} симв.): ${s ? s.source : 'в потоках не найден'}`);
+        if (s) {
+          const d = wordDiff(s.doc, seen);
+          out.push(d.length ? `разница поток → экран, ${d.length} мест ([-есть в потоке, нет на экране-] {+наоборот+}):` : 'поток и экран совпадают по словам', ...d);
+        }
+      });
+      return out.join('\n');
+    }
     const copyOut = (t) => { try { if (typeof GM_setClipboard === 'function') GM_setClipboard(t, 'text'); else navigator.clipboard.writeText(t); } catch (_) {} };
     let panel = null;
     function showPanel(kind) {
@@ -494,12 +736,12 @@
           pre{white-space:pre-wrap;max-height:60vh;overflow:auto;margin:6px 0;border:1px solid #8884;padding:4px}
           button{font:inherit;cursor:pointer;margin-right:6px}
         </style><div class="w"><b>ТамперОС</b>
-          <button class="d">диагностика</button><button class="p">анализ страницы</button><button class="r">● запись изменений</button><button class="h">снять подсветку</button>
+          <button class="d">диагностика</button><button class="p">анализ страницы</button><button class="f">поток</button><button class="r">● запись изменений</button><button class="h">снять подсветку</button>
           <button class="c">скопировать</button><button class="s">сохранить в /home машины</button><button class="x">закрыть</button>
           <span class="st"></span><pre class="t"></pre></div>`;
         document.body.appendChild(panel);
         const $ = (c) => sh.querySelector(c);
-        $('.d').onclick = () => fill('diag'); $('.p').onclick = () => fill('page');
+        $('.d').onclick = () => fill('diag'); $('.p').onclick = () => fill('page'); $('.f').onclick = () => fill('stream');
         $('.r').onclick = () => { if (rec) stopRec('остановлено кнопкой'); else startRec(); };
         $('.h').onclick = unmark;
         $('.x').onclick = () => { panel.remove(); panel = null; logSubs.delete(live); };
@@ -611,6 +853,7 @@
       const t = panel.shadowRoot.querySelector('.t');
       if (kind === 'diag') { t.textContent = diagText(); logSubs.add(live); return; }
       logSubs.delete(live);
+      if (kind === 'stream') { const x = streamText(); t.textContent = x; copyOut(x); panel.shadowRoot.querySelector('.st').textContent = 'скопировано в буфер'; return; }
       t.textContent = 'анализирую…';
       return pageText().then((x) => { t.textContent = x; copyOut(x); panel.shadowRoot.querySelector('.st').textContent = 'скопировано в буфер'; });
     }
@@ -627,14 +870,14 @@
         if (!st.box || !st.box.isConnected) {
           const anchor = root.tagName === 'PRE' ? root : c[c.length - 1];
           st.box = makeBox(anchor);
-          q(st.box, '.go').onclick = () => { st.ran = st.text; run(st.box, st.text); };
+          q(st.box, '.go').onclick = () => { st.ran = st.text; run(st.box, pick(root, st.text)); };
           if (st.ran) q(st.box, '.st').textContent = 'страница перерисовалась, нажми ▶ ещё раз';
         }
         if (text !== st.text) {                 // текст ещё растёт (стрим ответа) — ждём, пока успокоится
           st.text = text;
           clearTimeout(st.timer);
           st.timer = setTimeout(() => {
-            if (isAuto() && st.ran !== st.text) { st.ran = st.text; run(st.box, st.text); }
+            if (isAuto() && st.ran !== st.text) { st.ran = st.text; run(st.box, pick(root, st.text)); }
           }, 1500);
         }
       }
@@ -648,6 +891,6 @@
 
     function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
     // для тестов
-    if (window.__TAMPEROS_TEST__) window.__tamperos = {serialize, clusters, rootOf, markers, diagText, pageText, showPanel, startRec, stopRec};
+    if (window.__TAMPEROS_TEST__) window.__tamperos = {serialize, clusters, rootOf, markers, diagText, pageText, streamText, showPanel, startRec, stopRec, CAPS, pick};
   }
 })();
