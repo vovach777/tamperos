@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ТамперОС
 // @namespace    tamperos
-// @version      0.4.1
+// @version      0.4.2
 // @description  Харнесс в браузере: своя машина (Pyodide) прямо на странице чата; находит ТВП в ответах, гоняет и петлёй отдаёт результат модели.
 // @match        *://*/*
 // @noframes
@@ -226,6 +226,11 @@
     GM_registerMenuCommand('ТамперОС: окно (показать / спрятать)', () => toggleWin());
     GM_registerMenuCommand('ТамперОС: диагностика (сразу в буфер)', () => { showPanel('diag'); copyOut(diagText()); panel.shadowRoot.querySelector('.st').textContent = 'диагностика скопирована в буфер — вставь её в чат'; });
     GM_registerMenuCommand('ТамперОС: показать поле ввода и кнопку', () => showInputs());
+    GM_registerMenuCommand('ТамперОС: скопировать сессию петли (сразу в буфер)', async () => {
+      const s = sess || (await sAll()).sort((a, b) => (a.started < b.started ? 1 : -1))[0];
+      if (!s) return alert('Сессий ТВП-петли на этом сайте ещё нет.');
+      copyOut(sMd(s)); alert(`Сессия ${s.id} (${s.steps} шагов) скопирована в буфер.`);
+    });
     GM_registerMenuCommand('ТамперОС: селекторы этого сайта…', () => { wstate.tab = 'site'; wstate.hidden = true; toggleWin(); });
     GM_registerMenuCommand('ТамперОС: анализ страницы', () => showPanel('page'));
     GM_registerMenuCommand('ТамперОС: поток ответов (перехват)', () => showPanel('stream'));
@@ -917,8 +922,8 @@
         .it pre{white-space:pre-wrap;margin:2px 0;max-height:12em;overflow:auto;opacity:.85}
         .muted{opacity:.6}
       </style><div class="w"><div class="hd"><span class="v"></span><span class="t">ТамперОС</span><button class="min" title="свернуть">_</button><button class="cls" title="спрятать (вернуть: меню Tampermonkey → ТамперОС: окно)">×</button></div>
-        <div class="main"><div class="tabs"><button data-t="loop">ТВП-петля</button><button data-t="streams">потоки</button><button data-t="docs">документы ТВП</button><button data-t="hx">hx v3</button><button data-t="machine">машина</button><button data-t="site">сайт</button><button data-t="log">журнал</button><button class="rep">отчёты…</button></div>
-        <div class="bd"><div class="p loop"></div><div class="p streams"></div><div class="p docs"></div><div class="p hx"></div><div class="p machine"></div><div class="p site"></div><pre class="p log"></pre></div></div></div>`;
+        <div class="main"><div class="tabs"><button data-t="loop">ТВП-петля</button><button data-t="streams">потоки</button><button data-t="docs">документы ТВП</button><button data-t="hx">hx v3</button><button data-t="machine">машина</button><button data-t="site">сайт</button><button data-t="sess">сессии</button><button data-t="log">журнал</button><button class="rep">отчёты…</button></div>
+        <div class="bd"><div class="p loop"></div><div class="p streams"></div><div class="p docs"></div><div class="p hx"></div><div class="p machine"></div><div class="p site"></div><div class="p sess"></div><pre class="p log"></pre></div></div></div>`;
       document.documentElement.appendChild(win);
       const $ = (c) => sh.querySelector(c), hd = $('.hd');
       let grab = null;
@@ -1009,6 +1014,8 @@
         mPanel(sh.querySelector('.machine'));
       } else if (wstate.tab === 'site') {
         sitePanel(sh.querySelector('.site'));
+      } else if (wstate.tab === 'sess') {
+        sessPanel(sh.querySelector('.sess'));
       } else if (wstate.tab === 'log') {
         const l = sh.querySelector('.log');
         if (!l.textContent) l.textContent = LOG.join('\n') + '\n';
@@ -1330,6 +1337,104 @@ os.listdir('.')</textarea><button class="run">выполнить Python</button>
       if (K.w && K.state === 'готова' && Date.now() - mFilesAt > 3000) mFiles(box).catch(() => {});
     }
 
+    // ---------- журнал сессий ТВП-петли (как сессии hx): IndexedDB этого сайта, база tamperos, хранилище sessions ----------
+    // Сессия пишется по ходу каждого шага и переживает F5 и новый чат. События: sent (что харнес отдал в поле ввода),
+    // reply (полный ответ модели: из потока, кнопки Copy или экрана), run (документ, отчёт «копировать всё»), note.
+    const SDB = {db: null};
+    function sdb() {
+      if (SDB.db) return SDB.db;
+      SDB.db = new Promise((res, rej) => {
+        let rq; try { rq = indexedDB.open('tamperos', 1); } catch (e) { return rej(e); }
+        rq.onupgradeneeded = () => { const d = rq.result; if (!d.objectStoreNames.contains('sessions')) d.createObjectStore('sessions', {keyPath: 'id'}); };
+        rq.onsuccess = () => res(rq.result); rq.onerror = () => rej(rq.error);
+      });
+      SDB.db.catch((e) => { L('журнал сессий: IndexedDB недоступна: ' + e); SDB.db = null; });
+      return SDB.db;
+    }
+    async function sPut(s) {
+      try {
+        const d = await sdb();
+        await new Promise((res, rej) => { const tx = d.transaction('sessions', 'readwrite'); tx.objectStore('sessions').put(s); tx.oncomplete = res; tx.onerror = () => rej(tx.error); });
+      } catch (e) { L('журнал сессий: не записался: ' + e); }
+    }
+    async function sAll() {
+      try {
+        const d = await sdb();
+        return await new Promise((res, rej) => { const rq = d.transaction('sessions').objectStore('sessions').getAll(); rq.onsuccess = () => res(rq.result || []); rq.onerror = () => rej(rq.error); });
+      } catch (e) { return []; }
+    }
+    let sess = null;
+    const pad = (n) => String(n).padStart(2, '0');
+    function sNew(goal) {
+      const d = new Date();
+      sess = {id: `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`,
+        host: location.host, url: location.href, goal, started: d.toISOString(), updated: d.toISOString(), status: 'идёт', steps: 0, events: []};
+      sPut(sess);
+      return sess;
+    }
+    function sLog(kind, o) {
+      if (!sess) return;
+      sess.events.push(Object.assign({t: new Date().toISOString(), kind}, o));
+      sess.updated = new Date().toISOString(); sess.steps = tl.steps;
+      sPut(sess); wantRender();
+    }
+    function sStatus(st) { if (!sess) return; sess.status = st; sLog('note', {text: st}); }
+    const FENCE = '~~~~~~';
+    function sMd(s) {
+      const out = [`# Сессия ТВП ${s.id}`, '', `- сайт: ${s.url}`, `- цель: ${s.goal || '—'}`, `- начало: ${s.started}`, `- шагов: ${s.steps}`, `- статус: ${s.status}`, ''];
+      let step = 0;
+      for (const e of s.events) {
+        const tm = e.t.slice(11, 19);
+        if (e.kind === 'sent') out.push(`## → харнес отправил модели (${e.what || 'сообщение'}) · ${tm}`, FENCE, e.text, FENCE, '');
+        else if (e.kind === 'reply') out.push(`## ← ответ модели (${e.how}) · ${tm}`, FENCE, e.text, FENCE, '');
+        else if (e.kind === 'run') { step++; out.push(`## ⚙ прогон шага ${step}: ${e.total} · ${tm}${e.sent ? ' · отправлен модели' : ' · остался в поле ввода'}`, FENCE, e.report, FENCE, ''); }
+        else if (e.kind === 'note') out.push(`> ${tm} ${e.text}`, '');
+      }
+      return out.join('\n');
+    }
+    const sJsonl = (s) => s.events.map((e) => JSON.stringify(Object.assign({session: s.id}, e))).join('\n') + '\n';
+    function sDownload(name, text, type) {
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([text], {type}));
+      a.download = name; document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+    }
+    // Resume: стартовый промпт с той же целью + что уже сделано (последние результаты и ответ), в НОВОМ чате.
+    function sResumeText(s) {
+      const runs = s.events.filter((e) => e.kind === 'run').slice(-2);
+      const last = s.events.filter((e) => e.kind === 'reply').slice(-1)[0];
+      return TL_PROMPT(s.goal) + `\n\nПРОДОЛЖЕНИЕ сессии ${s.id}: в прошлом чате было ${s.steps} шагов.` +
+        (runs.length ? '\nПоследние результаты машины:\n' + runs.map((r) => cut(r.report, 1500)).join('\n---\n') : '') +
+        (last ? '\nТвой последний ответ там:\n' + cut(last.text, 1500) : '') + '\nПродолжай с того места.';
+    }
+    function sessPanel(box) {
+      if (!box.firstChild) {
+        box.innerHTML = `<div><button class="rf">обновить</button> <span class="muted">сессии ТВП-петли на ${location.host} (IndexedDB сайта)</span></div><div class="ls"></div><pre class="view" style="max-height:40vh;overflow:auto"></pre>`;
+        box.querySelector('.rf').onclick = () => { box.querySelector('.ls').textContent = ''; sessPanel(box); };
+      }
+      const ls = box.querySelector('.ls');
+      if (ls.dataset.at && Date.now() - ls.dataset.at < 3000) return;
+      ls.dataset.at = Date.now();
+      sAll().then((all) => {
+        all.sort((a, b) => (a.started < b.started ? 1 : -1));
+        ls.textContent = all.length ? '' : 'сессий пока нет: «Начать» во вкладке «ТВП-петля» создаёт сессию';
+        for (const s of all.slice(0, 30)) {
+          const it = document.createElement('div'); it.className = 'it';
+          it.innerHTML = `<div class="h"></div><button data-a="v">смотреть</button> <button data-a="c">скопировать</button> <button data-a="md">.md</button> <button data-a="j">.jsonl</button> <button data-a="r" title="стартовый промпт с той же целью и итогом прошлых шагов — вставляется в поле ввода нового чата">Resume</button>`;
+          it.querySelector('.h').textContent = `${s.id}${sess && sess.id === s.id ? ' (текущая)' : ''} · шагов ${s.steps} · ${s.status} · ${cut(s.goal || '—', 80)}`;
+          it.querySelector('[data-a="v"]').onclick = () => { box.querySelector('.view').textContent = sMd(s); };
+          it.querySelector('[data-a="c"]').onclick = () => { copyOut(sMd(s)); box.querySelector('.view').textContent = 'скопировано в буфер: ' + s.id; };
+          it.querySelector('[data-a="md"]').onclick = () => sDownload(`tamperos-session-${s.id}.md`, sMd(s), 'text/markdown');
+          it.querySelector('[data-a="j"]').onclick = () => sDownload(`tamperos-session-${s.id}.jsonl`, sJsonl(s), 'application/x-ndjson');
+          it.querySelector('[data-a="r"]').onclick = () => {
+            sess = s; tl.goal = s.goal; saveTl();
+            if (tlPaste(sResumeText(s), false)) { sLog('sent', {what: 'Resume в новом чате', text: sResumeText(s)}); tl.on = true; tl.steps = 0; tl.limit = tl.ask = false; tlSay('Resume в поле ввода: отправь его в НОВОМ чате, петля продолжит эту сессию'); }
+          };
+          ls.appendChild(it);
+        }
+      });
+    }
+
     // ---------- ТВП-петля: харнесс как hx, но язык вычислений — ТВП ----------
     // «Начать»: стартовый промпт (формат ТВП + правила + цель) в поле ввода и отправка. Дальше по кругу:
     // ответ модели (из перехваченного потока, иначе кнопка Copy сайта, иначе разметка экрана) → документ ТВП →
@@ -1387,15 +1492,16 @@ os.listdir('.')</textarea><button class="run">выполнить Python</button>
     function tlStart() {
       const goal = (tl.goal || readInput()).trim();
       if (!tlPaste(TL_PROMPT(goal), tl.send)) return;
-      tl.on = true; tl.steps = 0; tl.limit = false; tl.seen = tl.stepped = '';
+      sNew(goal); sLog('sent', {what: 'стартовый промпт', text: TL_PROMPT(goal)});
+      tl.on = true; tl.steps = 0; tl.limit = false; tl.ask = false; tl.reminds = 0; tl.seen = tl.stepped = '';
       tlSay(tl.send ? 'стартовый промпт отправлен, жду ответ модели' : 'стартовый промпт в поле ввода: отправь его');
     }
-    function tlStop(why) { tl.on = false; clearTimeout(tl.timer); tl.timer = null; tlSay(why || 'остановлена'); }
+    function tlStop(why) { tl.on = false; tl.ask = false; clearTimeout(tl.timer); tl.timer = null; tlSay(why || 'остановлена'); sStatus(why || 'остановлена'); }
     function tlGoOn() {
       const el = inputBox(); if (!el) return tlSay('нет поля ввода');
       tl.limit = false; tl.steps = 0; tl.on = true;
       tl.sentAt = Date.now(); tl.lastCap = CAPS.length ? CAPS[CAPS.length - 1].id : 0;
-      pressSend(el); tlSay('дальше: отправлено, жду ответ');
+      pressSend(el); tlSay('дальше: отправлено, жду ответ'); sLog('note', {text: '«дальше»: результат отправлен модели'});
     }
     // Поток ответа на наше сообщение: все потоки, начатые после отправки. Пока хоть один идёт — ждём конца.
     // Из законченных берём тот, где больше текста (рядом бывают служебные запросы: заголовок чата, счётчики).
@@ -1412,7 +1518,7 @@ os.listdir('.')</textarea><button class="run">выполнить Python</button>
       tl.timer = setTimeout(() => { tl.timer = null; try { tlTick(); } catch (e) { L('ТВП-петля: ' + e); } }, ms == null ? 1500 : ms);
     }
     function tlTick() {
-      if (!tl.on || tl.busy || tl.limit) return;
+      if (!tl.on || tl.busy || tl.limit || tl.ask) return;
       const cs = tlStreams();
       const live = cs.find((c) => !c.done);
       if (live) { tlSay(`жду конца ответа: поток #${live.id} идёт, ${assemble(live).text.length} симв.`); return; }
@@ -1431,7 +1537,11 @@ os.listdir('.')</textarea><button class="run">выполнить Python</button>
       viaCopy(copyBtnFor(el)).then((raw) => tlStep(raw || serialize(el), raw ? 'кнопка Copy сайта' : 'разметка экрана'));
     }
     // Ответ без документа: короткое напоминание формата модели (не больше двух подряд), потом ждём тебя.
-    const TL_REMIND = 'В твоём ответе нет документа ТВП, машине нечего выполнять. Напоминаю формат: весь документ одним блоком кода; !table: имя перед таблицей; слот — ячейка с кодом в обратных кавычках: `!выражение` или `!?проверка`; многострочное — в !def имя() без двоеточия. Если цель достигнута — напиши DONE и итог списком.';
+    const TL_REMIND = 'В твоём ответе нет документа ТВП, машине нечего выполнять. Напоминаю формат: весь документ одним блоком кода; !table: имя перед таблицей; слот — ячейка с кодом в обратных кавычках: `!выражение` или `!?проверка`; многострочное — в !def имя() без двоеточия. Если цель уже достигнута — напиши слово DONE и итог списком, документ тогда не нужен.';
+    // DONE — отдельным словом заглавными где угодно: «DONE», «**DONE**», «## DONE», «DONE.», «DONE:».
+    const tlIsDone = (text) => /(^|[^A-Za-z_])DONE([^A-Za-z_]|$)/.test(text);
+    // Итог без DONE: заголовок или строка «Итог/Итоги/Вывод/Резюме/Summary/Conclusion».
+    const tlLooksFinal = (text) => /(^|\n)[\s#>*_\-]*(итог|итоги|вывод|выводы|резюме|summary|conclusion)(?![\p{L}])/iu.test(text);
     function whyNoDoc(text) {
       if (!fences(text).length && !/\|/.test(text)) return 'нет ни блока кода, ни таблицы';
       if (/(^|\|)\s*!\??[^`|]+\|/m.test(text) && !/`!/.test(text)) return 'слоты без обратных кавычек';
@@ -1441,14 +1551,19 @@ os.listdir('.')</textarea><button class="run">выполнить Python</button>
     async function tlStep(text, how) {
       if (tl.busy) return;
       tl.busy = true;
+      sLog('reply', {how, text});
       try {
         let docs = fences(text).filter((f) => RAW_SLOT.test(f));
         if (!docs.length && RAW_SLOT.test(text)) docs = [text];
         if (!docs.length) {
-          if (/(^|\n)\s*\**DONE\b/.test(text)) { tl.steps = 0; tlStop('DONE: модель закончила, итог в чате'); return; }
+          if (tlIsDone(text)) { tl.steps = 0; tlStop('DONE: модель закончила, итог в чате'); return; }
+          if (tlLooksFinal(text)) {                     // итог без слова DONE: решает человек, модель не дёргаем
+            tl.ask = true; tl.steps = 0;
+            tlSay(`в ответе (${how}) нет документа, но похоже на итог: «закончить» или «напомнить формат»?`); sStatus('похоже на итог без DONE, жду решения'); return;
+          }
           const why = whyNoDoc(text);
           tl.reminds = (tl.reminds || 0) + 1;
-          if (tl.send && tl.reminds <= 2 && tlPaste(TL_REMIND, true)) { tlSay(`в ответе (${how}) нет документа ТВП: ${why} — отправил напоминание формата (${tl.reminds}/2)`); return; }
+          if (tl.send && tl.reminds <= 2 && tlPaste(TL_REMIND, true)) { sLog('sent', {what: 'напоминание формата: ' + why, text: TL_REMIND}); tlSay(`в ответе (${how}) нет документа ТВП: ${why} — отправил напоминание формата (${tl.reminds}/2)`); return; }
           tl.steps = 0; tlSay(`в ответе (${how}) нет документа ТВП: ${why} — жду тебя: ответь в чате, петля продолжит`); return;
         }
         tl.reminds = 0;
@@ -1462,6 +1577,7 @@ os.listdir('.')</textarea><button class="run">выполнить Python</button>
         tlSay(`шаг ${tl.steps}: отправляю результат…`);
         if (!tlPaste(rep, tl.send && !hitLimit)) { tlStop('не нашлось поле ввода, чтобы отдать результат'); return; }
         const total = (r.result.summary.match(/total: [^\n]*/) || [''])[0];
+        sLog('run', {doc, report: rep, total, sent: tl.send && !hitLimit});
         if (hitLimit) { tl.limit = true; tlSay(`${TL_MAX} шагов подряд: результат (${total}) в поле ввода, «дальше» отправит`); }
         else tlSay(`шаг ${tl.steps}: ${total}${tl.send ? ', отправлено, жду ответ' : ', результат в поле ввода: отправь'}`);
       } catch (e) { tlStop('💥 ' + e.message); } finally { tl.busy = false; }
@@ -1470,7 +1586,7 @@ os.listdir('.')</textarea><button class="run">выполнить Python</button>
       if (!box.firstChild) {
         box.innerHTML = `<div><textarea class="goal" rows="2" style="width:100%;box-sizing:border-box" placeholder="цель (пусто — возьму текст из поля ввода чата)"></textarea></div>
           <div><button class="st0" title="вставить стартовый промпт ТВП с целью и отправить">Начать</button> <button class="stop">стоп</button>
-          <button class="go" hidden>дальше</button> <label><input type="checkbox" class="snd"> отправлять сам</label>
+          <button class="go" hidden>дальше</button> <button class="fin" hidden>закончить</button> <button class="rem" hidden>напомнить формат</button> <label><input type="checkbox" class="snd"> отправлять сам</label>
           <button class="pr" title="показать стартовый промпт">промпт</button></div><div class="s"></div><pre class="obs"></pre>`;
         const $ = (c) => box.querySelector(c);
         $('.goal').value = tl.goal; $('.goal').onchange = () => { tl.goal = $('.goal').value.trim(); saveTl(); };
@@ -1478,10 +1594,13 @@ os.listdir('.')</textarea><button class="run">выполнить Python</button>
         $('.st0').onclick = () => { tl.goal = $('.goal').value.trim(); saveTl(); tlStart(); };
         $('.stop').onclick = () => tlStop('остановлена кнопкой');
         $('.go').onclick = () => tlGoOn();
+        $('.fin').onclick = () => { tl.ask = false; tlStop('закончено тобой: модель подвела итог'); };
+        $('.rem').onclick = () => { tl.ask = false; if (tlPaste(TL_REMIND, true)) { tlSay('напоминание формата отправлено, жду ответ'); sLog('sent', {what: 'напоминание формата (по кнопке)', text: TL_REMIND}); } };
         $('.pr').onclick = () => { $('.obs').textContent = TL_PROMPT(tl.goal || '…'); };
       }
       const $ = (c) => box.querySelector(c);
       $('.go').hidden = !tl.limit;
+      $('.fin').hidden = $('.rem').hidden = !tl.ask;
       $('.s').textContent = `${tl.on ? '● петля идёт' : '○ петля стоит'} · шагов подряд ${tl.steps}/${TL_MAX} · ${tl.status}`;
       if (tl.last) $('.obs').textContent = cut(tl.last, 1500);
     }
@@ -1543,6 +1662,7 @@ os.listdir('.')</textarea><button class="run">выполнить Python</button>
     function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
     // для тестов
     if (window.__TAMPEROS_TEST__) window.__tamperos_k = {K, kStart, kCall, request};
+    if (window.__TAMPEROS_TEST__) window.__tamperos_s = {sAll, sMd, getSess: () => sess};
     if (window.__TAMPEROS_TEST__) window.__tamperos_tl = {tl, tlStart, tlStop, tlGoOn, TL_PROMPT, inputsText, sel, selSrc, inputBox, sendBtn};
     if (window.__TAMPEROS_TEST__) window.__tamperos_hx = {state: () => ({hxLoop, hxBusy, hxStatus, hxLastObs, hx}), hxNew, hxStep, setLoop: (v) => { hxLoop = v; }};
     if (window.__TAMPEROS_TEST__) window.__tamperos = {serialize, clusters, rootOf, markers, diagText, pageText, streamText, showPanel, startRec, stopRec, CAPS, pick, renderWin, toggleWin, getWin: () => win, wstate: () => wstate};

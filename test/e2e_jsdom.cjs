@@ -4,6 +4,7 @@
 // Чего тест НЕ проверяет: реальный Tampermonkey (синхронизация хранилища между вкладками),
 // coi-serviceworker, IndexedDB браузера, CSP настоящих сайтов.
 const { JSDOM } = require('jsdom');
+require('fake-indexeddb/auto');                       // IndexedDB «сайта»: общая для вкладок одного процесса, как у браузера
 const { Worker: NodeWorker } = require('worker_threads');
 const fs = require('fs'), path = require('path');
 const here = __dirname, root = path.join(here, '..'), machineDir = root, docsDir = path.join(here, 'docs');
@@ -47,6 +48,7 @@ function tab(name, url, html) {
   // jsdom не ставит event.source у window.postMessage (в браузере source === window): чиним только в тесте.
   w.postMessage = (data, origin) => setTimeout(() => w.dispatchEvent(new w.MessageEvent('message', { data, origin: w.location.origin, source: w })), 0);
   w.alert = (s) => console.log(`[${name}] alert: ${s}`); w.prompt = () => null;
+  w.indexedDB = globalThis.indexedDB;
   w.URL.createObjectURL = () => 'blob:tamperos-test'; w.URL.revokeObjectURL = () => {};
   w.__workers = 0;
   w.Worker = class {
@@ -127,7 +129,7 @@ async function tvpLoop(ok) {
   const replies = [
     'Проверяю: машина считает. Гипотеза: 2**10 = 1024.\n```tvp\n!init: TIMEOUT=5\n!def two()\n    return 1 + 1\n!table: demo\n| что | слот |\n|---|---|\n| степень | `!two() ** 10` |\n| проверка | `!?prep__demo__1 == 1024` |\n```\n',
     'Сейчас подумаю над следующим шагом, документ пришлю позже.',
-    'DONE\n- 2**10 = 1024, проверено слотом.',
+    'Всё проверено.\n\n**DONE.**\n- 2**10 = 1024, проверено слотом.',
   ];
   let turn = 0; const seenByModel = [];
   X.fetch = async () => {
@@ -168,10 +170,65 @@ async function tvpLoop(ok) {
   console.log((c3 ? 'OK   ' : 'FAIL ') + 'шаг: документ из потока → машина → «копировать всё» отправлен модели:\n' + (seenByModel[1] || '').split('\n').slice(0, 4).map((x) => '    ' + x).join('\n'));
   const c4 = /DONE/.test(st) && !L.tl.on && /^В твоём ответе нет документа ТВП/.test(seenByModel[2] || '');
   console.log((c4 ? 'OK   ' : 'FAIL ') + 'ответ без документа → напоминание формата модели; DONE останавливает петлю');
-  return ok && c0 && c1 && c2 && c3 && c4;
+  // журнал сессии: пишется по ходу, переживает F5 (новая вкладка того же сайта читает его из IndexedDB)
+  await new Promise((r) => setTimeout(r, 300));
+  const F5 = tab('tlchat-f5', 'https://tlchat.example/chat', '<!doctype html><body><form><textarea></textarea></form></body>');
+  F5.__TAMPEROS_TEST__ = true; runUserscript(F5, USER);
+  const all = await F5.__tamperos_s.sAll();
+  const se = all[0] || { events: [] }, kinds = se.events.map((e) => e.kind).join(',');
+  const md = all[0] ? F5.__tamperos_s.sMd(se) : '';
+  const c5 = all.length === 1 && se.goal === 'Посчитай 2**10 и проверь' && kinds === 'sent,reply,run,reply,sent,reply,note' &&
+    /^Ты подключена/.test(se.events[0].text) && /## ⚙ прогон шага 1: total: 2\/2/.test(md) && /## ← ответ модели \(поток #1\)/.test(md) && /DONE/.test(se.status);
+  console.log((c5 ? 'OK   ' : 'FAIL ') + `журнал сессии после F5: ${all.length} сессия, события ${kinds}, статус «${se.status}»`);
+  console.log(md.split('\n').filter((l) => /^(#|> )/.test(l)).map((l) => '    ' + l).join('\n'));
+  return ok && c0 && c1 && c2 && c3 && c4 && c5;
 }
 // Машина поднимается только по первому запросу: страница, где ничего не прогоняли, Pyodide не грузит.
 
+// ТВП-петля (0.4.0): «Начать» → стартовый промпт ТВП с целью уходит в чат → ответ потоком с документом →
+// прогон на машине → «копировать всё» уходит модели → ответ DONE → петля стоит.
+async function tvpFinal(ok) {
+  const X = tab('tlfin', 'https://tlfin.example/chat', '<!doctype html><body><div class="msgs"></div><form><textarea id="in"></textarea><button type="submit" aria-label="Send">→</button></form></body>');
+  X.__TAMPEROS_TEST__ = true; X.TextDecoder = TextDecoder;
+  const replies = ['## Итог\n- машина: Pyodide 0.27.2 в воркере на странице\n- /home в IndexedDB сайта'];
+  let turn = 0; const seenByModel = [];
+  X.fetch = async () => {
+    const text = replies[Math.min(turn, replies.length - 1)]; turn++;
+    const enc = new TextEncoder();
+    const body = new ReadableStream({ async start(ctl) {
+      for (let i = 0; i < text.length; i += 20) { ctl.enqueue(enc.encode('data: ' + JSON.stringify({ choices: [{ delta: { content: text.slice(i, i + 20) } }] }) + '\n\n')); await new Promise((r) => setTimeout(r, 3)); }
+      ctl.enqueue(enc.encode('data: [DONE]\n\n')); ctl.close();
+    } });
+    return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  };
+  runUserscript(X, USER);
+  const form = X.document.querySelector('form'), ta = X.document.getElementById('in');
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const t = ta.value; ta.value = ''; seenByModel.push(t);
+    const u = X.document.createElement('div'); u.className = 'msg msg-user'; u.textContent = t; X.document.querySelector('.msgs').appendChild(u);
+    const res = await X.fetch('/api/chat', { method: 'POST' }); const rd = res.body.getReader(); let all = '';
+    for (;;) { const { done, value } = await rd.read(); if (done) break; all += new TextDecoder().decode(value); }
+    const a = X.document.createElement('div'); a.className = 'msg msg-assistant'; a.textContent = all; X.document.querySelector('.msgs').appendChild(a);
+  });
+  const L = X.__tamperos_tl;
+  X.__tamperos.toggleWin();
+  const w = X.__tamperos.getWin();
+  w.shadowRoot.querySelector('.tabs button[data-t="loop"]').click();
+  const lp = w.shadowRoot.querySelector('.loop');
+  lp.querySelector('.goal').value = 'Узнай, как устроена машина';
+  lp.querySelector('.st0').click();
+  let st = '';
+  for (let i = 0; i < 60 && !/похоже на итог/.test(st); i++) { await new Promise((r) => setTimeout(r, 500)); st = L.tl.status; }
+  await new Promise((r) => setTimeout(r, 400));
+  const finBtn = lp.querySelector('.fin');
+  const c1 = /похоже на итог/.test(st) && seenByModel.length === 1 && finBtn && !finBtn.hidden;
+  console.log((c1 ? 'OK   ' : 'FAIL ') + `итог без DONE: напоминание модели не ушло (сообщений ${seenByModel.length}), в окне вопрос: ${st}`);
+  finBtn.click();
+  const c2 = !L.tl.on && /закончено тобой/.test(L.tl.status) && seenByModel.length === 1;
+  console.log((c2 ? 'OK   ' : 'FAIL ') + '«закончить» останавливает петлю: ' + L.tl.status);
+  return ok && c1 && c2;
+}
 // 0.4.1: свои селекторы для сайта. Сайт с нестандартной разметкой: поле — div contenteditable="plaintext-only",
 // кнопка — div role=button, ответы — .bubble.bot. Общие правила поле не находят; выбор кликом и сохранение — находят.
 async function siteSelectors(ok) {
@@ -395,6 +452,7 @@ async function lossySite(ok) {
       ok = (await lossySite(ok));
       ok = (await hxChat(ok));
       ok = (await tvpLoop(ok));
+      ok = (await tvpFinal(ok));
       ok = (await lazyKernel(ok));
       ok = (await siteSelectors(ok));
       console.log(ok ? 'E2E OK' : 'E2E FAIL');
