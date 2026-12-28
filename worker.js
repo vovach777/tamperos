@@ -1,0 +1,170 @@
+// ТамперОС: воркер машины. Pyodide + /home в IndexedDB (IDBFS).
+// Протокол с главным потоком (machine.js), всё через postMessage:
+//   main → worker: {k:'init', ib?}            ib — SharedArrayBuffer для прерываний (опция)
+//                  {k:'tvp', id, doc}         прогнать ТВП-документ
+//                  {k:'py', id, code}         выполнить Python (консоль страницы)
+//                  {k:'put', id, files:[{path, data}]}  положить файлы в /home
+//                  {k:'unzip', id, data}      распаковать zip в /home
+//                  {k:'zip', id}              собрать /home в zip
+//                  {k:'ls', id}               список файлов /home
+//   worker → main: {k:'ready', version} | {k:'slot', t, table, n} | {k:'slotend'}
+//                  {k:'done', id, ...} | {k:'fail', id, error}
+'use strict';
+const PYODIDE_URL = 'https://cdn.jsdelivr.net/pyodide/v0.27.2/full/';
+const HOME = '/home';
+const CWD = '/home';   // cwd = /home: загруженные файлы видны по относительным путям
+
+let py = null, ib = null, ready = null;
+
+// Хуки таймера слота: Python зовёт их из runner_tamperos._run_code.
+// slot_end возвращает true, если срок вышел по часам воркера (как сработал бы setitimer).
+let deadline = Infinity;
+self.tos_slot_begin = (t, table, n) => {
+  deadline = performance.now() + Number(t) * 1000;
+  postMessage({k: 'slot', t: Number(t), table: String(table), n: Number(n)});
+};
+self.tos_slot_end = () => {
+  const expired = performance.now() > deadline;
+  deadline = Infinity;
+  if (ib) Atomics.store(ib, 0, 0); // гасим запоздалое прерывание
+  postMessage({k: 'slotend'});
+  return expired;
+};
+
+function syncfs(populate) {
+  return new Promise((res, rej) => py.FS.syncfs(populate, (e) => e ? rej(e) : res()));
+}
+
+async function boot(msg) {
+  importScripts(PYODIDE_URL + 'pyodide.js');
+  py = await loadPyodide({indexURL: PYODIDE_URL});
+  const FS = py.FS;
+  try { FS.mkdirTree(HOME); } catch (e) {}
+  FS.mount(FS.filesystems.IDBFS, {}, HOME);
+  await syncfs(true);
+  try { FS.mkdirTree('/home/pyodide'); } catch (e) {}  // $HOME Pyodide, внутри IDBFS
+  if (msg.ib) {
+    ib = new Int32Array(msg.ib);
+    py.setInterruptBuffer(ib);
+  }
+  const src = await (await fetch('runner_tamperos.py', {cache: 'no-cache'})).text();
+  FS.writeFile('/tmp/runner_tamperos.py', src);
+  py.runPython(`
+import sys, os, js
+sys.path.insert(0, '/tmp')
+os.chdir('${CWD}')
+import runner_tamperos as _tvp
+def _tos_start(t):
+    js.tos_slot_begin(t, _tvp._SLOT_INFO["table"], _tvp._SLOT_INFO["n"])
+def _tos_stop():
+    return bool(js.tos_slot_end())
+_tvp.set_timer(_tos_start, _tos_stop)
+_tvp_persist = {}
+def _tos_run_tvp(doc):
+    summary, results, journal = _tvp.run_doc(doc, _tvp_persist)
+    rows = [[t, n, s, shown, ok, why] for (t, n, s, shown, ok, why) in results]
+    return {"summary": summary, "results": rows, "journal": repr(journal)}
+def _tos_zip_home():
+    import zipfile, io
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for root, dirs, files in os.walk("${HOME}"):
+            for f in files:
+                p = os.path.join(root, f)
+                z.write(p, os.path.relpath(p, "${HOME}"))
+    return buf.getvalue()
+def _tos_unzip(data):
+    import zipfile, io
+    with zipfile.ZipFile(io.BytesIO(bytes(data))) as z:
+        names = z.namelist()
+        for n in names:
+            if n.startswith("/") or ".." in n.split("/"):
+                raise ValueError("плохой путь в zip: " + n)
+        z.extractall("${HOME}")
+    return len(names)
+def _tos_ls():
+    out = []
+    for root, dirs, files in os.walk("${HOME}"):
+        for f in files:
+            p = os.path.join(root, f)
+            out.append([os.path.relpath(p, "${HOME}"), os.path.getsize(p)])
+    return sorted(out)
+`);
+  postMessage({k: 'ready', version: py.version, interrupt: !!ib});
+}
+
+function toJs(v) {
+  if (v && typeof v.toJs === 'function') {
+    const r = v.toJs({dict_converter: Object.fromEntries});
+    v.destroy();
+    return r;
+  }
+  return v;
+}
+
+async function handle(m) {
+  const g = py.globals;
+  switch (m.k) {
+    case 'tvp': {
+      const r = toJs(g.get('_tos_run_tvp')(m.doc));
+      await syncfs(false);
+      return r;
+    }
+    case 'py': {
+      let out = '';
+      py.setStdout({batched: (s) => { out += s + '\n'; }});
+      py.setStderr({batched: (s) => { out += s + '\n'; }});
+      try {
+        const v = await py.runPythonAsync(m.code);
+        const shown = v === undefined ? '' : String(v);
+        if (v && v.destroy) v.destroy();
+        return {out, value: shown};
+      } finally {
+        py.setStdout(); py.setStderr();
+        await syncfs(false);
+      }
+    }
+    case 'put': {
+      for (const f of m.files) {
+        const clean = f.path.replace(/^\/+/, '');
+        if (clean.split('/').includes('..')) throw new Error('плохой путь: ' + f.path);
+        const full = HOME + '/' + clean;
+        py.FS.mkdirTree(full.slice(0, full.lastIndexOf('/')));
+        py.FS.writeFile(full, new Uint8Array(f.data));
+      }
+      await syncfs(false);
+      return {count: m.files.length};
+    }
+    case 'unzip': {
+      const n = g.get('_tos_unzip')(new Uint8Array(m.data));
+      await syncfs(false);
+      return {count: n};
+    }
+    case 'zip': {
+      const p = g.get('_tos_zip_home')();
+      const bytes = p.toJs(); p.destroy();
+      const copy = bytes.slice();
+      return {data: copy.buffer, transfer: true};
+    }
+    case 'ls':
+      return {files: toJs(g.get('_tos_ls')())};
+    default:
+      throw new Error('неизвестная команда ' + m.k);
+  }
+}
+
+let queue = Promise.resolve();
+self.onmessage = (e) => {
+  const m = e.data;
+  if (m.k === 'init') { ready = boot(m).catch((err) => postMessage({k: 'bootfail', error: String(err)})); return; }
+  queue = queue.then(async () => {
+    await ready;
+    try {
+      const r = await handle(m);
+      if (r && r.transfer) postMessage({k: 'done', id: m.id, data: r.data}, [r.data]);
+      else postMessage({k: 'done', id: m.id, ...r});
+    } catch (err) {
+      postMessage({k: 'fail', id: m.id, error: String(err && err.message || err)});
+    }
+  });
+};

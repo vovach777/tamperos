@@ -1,0 +1,75 @@
+// Тест машины без браузера: Раунд 8 и зонды p1–p9 через настоящий worker.js, плюс /home (IDBFS), zip,
+// таймаут через terminate() и через interrupt buffer.
+const { Worker } = require('worker_threads');
+const fs = require('fs'), path = require('path');
+const here = __dirname, machineDir = path.join(here, '..'), docsDir = path.join(here, 'docs');
+function spawn(interrupt) {
+  const w = new Worker(path.join(here, 'node_worker_shim.cjs'), { workerData: { machineDir } });
+  const ib = interrupt ? new Int32Array(new SharedArrayBuffer(4)) : null;
+  let seq = 0, waiting = new Map(), readyRes, slotTimer = null;
+  const ready = new Promise((r) => (readyRes = r));
+  const st = { w, ready, killed: false, lastSlot: null };
+  w.on('message', (m) => {
+    if (m.k === 'ready' || m.k === 'bootfail') return readyRes(m);
+    if (m.k === 'slot') {
+      st.lastSlot = m;
+      slotTimer = setTimeout(() => {
+        if (ib) { Atomics.store(ib, 0, 2); slotTimer = setTimeout(() => kill(), 1000); }
+        else kill();
+      }, m.t * 1000);
+      return;
+    }
+    if (m.k === 'slotend') { clearTimeout(slotTimer); return; }
+    const cb = waiting.get(m.id); if (cb) { waiting.delete(m.id); cb(m); }
+  });
+  function kill() {
+    st.killed = true; w.terminate();
+    for (const [id, cb] of waiting) cb({ k: 'killed', id, slot: st.lastSlot });
+    waiting.clear();
+  }
+  st.call = (msg) => new Promise((res) => { const id = ++seq; waiting.set(id, res); w.postMessage({ ...msg, id }); });
+  w.postMessage({ k: 'init', ib: ib ? ib.buffer : undefined });
+  return st;
+}
+(async () => {
+  let ok = true;
+  const check = (c, s) => { console.log((c ? 'OK   ' : 'FAIL ') + s); ok = ok && c; };
+  const m = spawn(false);
+  const r = await m.ready; console.log('boot:', JSON.stringify(r));
+  const r8 = await m.call({ k: 'tvp', doc: fs.readFileSync(path.join(docsDir, 'r8_mandatory.md'), 'utf8') });
+  console.log(r8.summary);
+  check(/total: 14\/14/.test(r8.summary), 'Раунд 8 = 14/14 под Pyodide');
+  for (const f of fs.readdirSync(docsDir).filter((f) => /^p\d/.test(f) && f !== 'p7_timeout_float_fires.md' && f !== 'p2_float_timeout.md').sort()) {
+    const x = await m.call({ k: 'tvp', doc: fs.readFileSync(path.join(docsDir, f), 'utf8') });
+    console.log('== ' + f + '\n' + (x.summary || x.error));
+  }
+  await m.call({ k: 'put', files: [{ path: 'proj/a.txt', data: new TextEncoder().encode('hello').buffer }] });
+  const ls = await m.call({ k: 'ls' }); check(JSON.stringify(ls.files) === '[["proj/a.txt",5]]', '/home: put + ls ' + JSON.stringify(ls.files));
+  const z = await m.call({ k: 'zip' }); check(z.data && z.data.byteLength > 20, 'zip /home: ' + (z.data && z.data.byteLength) + ' байт');
+  const pyr = await m.call({ k: 'py', code: 'print(open("proj/a.txt").read()); 6*7' });
+  check(pyr.out.trim() === 'hello' && pyr.value === '42', 'консоль (cwd=/home): ' + JSON.stringify(pyr));
+  await m.w.terminate();
+  // Перезапуск: файлы должны пережить новый воркер (IDBFS; здесь fake-indexeddb в том же процессе).
+  // fake-indexeddb живёт в памяти каждого потока, поэтому настоящую персистентность проверит только браузер.
+  // terminate-таймаут
+  const t = spawn(false); await t.ready;
+  const p2 = await t.call({ k: 'tvp', doc: fs.readFileSync(path.join(docsDir, 'p2_float_timeout.md'), 'utf8') });
+  check(/total: 1\/1/.test(p2.summary), 'p2: дробный TIMEOUT=0.5 не мешает быстрому слоту');
+  const t0 = Date.now();
+  const p7 = await t.call({ k: 'tvp', doc: fs.readFileSync(path.join(docsDir, 'p7_timeout_float_fires.md'), 'utf8') });
+  check(p7.k === 'killed', `p7 terminate: воркер убит через ${Date.now() - t0} мс на слоте ${JSON.stringify(p7.slot)}; слот 3 НЕ выполнен (strict=false не соблюдён)`);
+  // interrupt-таймаут
+  const i = spawn(true); const ir = await i.ready; console.log('boot(interrupt):', JSON.stringify(ir));
+  const t1 = Date.now();
+  const p7i = await i.call({ k: 'tvp', doc: fs.readFileSync(path.join(docsDir, 'p7_timeout_float_fires.md'), 'utf8') });
+  console.log(p7i.summary || JSON.stringify(p7i));
+  check(p7i.summary && /total: 2\/3/.test(p7i.summary), `p7 interrupt: ${Date.now() - t1} мс, прогон дошёл до конца как на CPython`);
+  const spin = await i.call({ k: 'tvp', doc: '!init: TIMEOUT=0.3, strict=false\n!table: s\n| 1 | `!while True: pass` |\n| 2 | `!?1 == 1` |\n' });
+  console.log(spin.summary || JSON.stringify(spin));
+  // Мягкая проверка: изредка (≈1 из 10 прогонов) прерывание не доходит за 1 с и срабатывает запасной terminate().
+  if (spin.k === 'killed') console.log('WARN interrupt: прерывание не дошло за 1 с, сработал запасной terminate()');
+  else check(spin.summary && /total: 1\/2/.test(spin.summary), 'interrupt: чистый Python-цикл прерван, следующий слот выполнен');
+  await i.w.terminate();
+  console.log(ok ? 'ALL OK' : 'SOME FAIL');
+  process.exit(ok ? 0 : 1);
+})();

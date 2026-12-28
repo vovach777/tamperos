@@ -1,0 +1,116 @@
+// Сквозной тест без браузера: две «вкладки» jsdom (чат и машина) с общим поддельным хранилищем
+// Tampermonkey. На машине крутится настоящий machine.js, его Worker — настоящий worker.js в node
+// (см. node_worker_shim.cjs). На чате — настоящий tamperos.user.js в роли моста.
+// Чего тест НЕ проверяет: реальный Tampermonkey (синхронизация хранилища между вкладками),
+// coi-serviceworker, IndexedDB браузера, CSP настоящих сайтов.
+const { JSDOM } = require('jsdom');
+const { Worker: NodeWorker } = require('worker_threads');
+const fs = require('fs'), path = require('path');
+const here = __dirname, root = path.join(here, '..'), machineDir = root, docsDir = path.join(here, 'docs');
+const USER = fs.readFileSync(path.join(root, 'tamperos.user.js'), 'utf8');
+
+// ---- поддельное хранилище Tampermonkey, общее для «вкладок» ----
+const store = new Map(); const listeners = new Map(); let lid = 0;
+function gmFor(tabName, win) {
+  const clone = (v) => v === undefined ? undefined : JSON.parse(JSON.stringify(v));
+  const fire = (k, o, n) => { for (const [, l] of listeners) if (l.key === k) setTimeout(() => l.cb(k, clone(o), clone(n), l.tab !== tabName), 0); };
+  return {
+    GM_getValue: (k, d) => store.has(k) ? clone(store.get(k)) : d,
+    GM_setValue: (k, v) => { const o = store.get(k); store.set(k, clone(v)); fire(k, o, v); },
+    GM_deleteValue: (k) => { const o = store.get(k); store.delete(k); fire(k, o, undefined); },
+    GM_addValueChangeListener: (k, cb) => { const id = ++lid; listeners.set(id, { key: k, cb, tab: tabName }); return id; },
+    GM_removeValueChangeListener: (id) => listeners.delete(id),
+    GM_openInTab: (u) => console.log(`[${tabName}] GM_openInTab ${u}`),
+    GM_registerMenuCommand: () => {},
+  };
+}
+function tab(name, url, html) {
+  const dom = new JSDOM(html, { url, runScripts: 'outside-only', pretendToBeVisual: true });
+  const w = dom.window;
+  Object.assign(w, gmFor(name, w));
+  // jsdom не ставит event.source у window.postMessage (в браузере source === window): чиним только в тесте.
+  w.postMessage = (data, origin) => setTimeout(() => w.dispatchEvent(new w.MessageEvent('message', { data, origin: w.location.origin, source: w })), 0);
+  w.alert = (s) => console.log(`[${name}] alert: ${s}`); w.prompt = () => null;
+  return w;
+}
+
+(async () => {
+  // ---- вкладка-машина ----
+  const mHtml = fs.readFileSync(path.join(machineDir, 'index.html'), 'utf8').replace(/<script src="[^"]+"><\/script>/g, '');
+  const M = tab('machine', 'https://vovach777.github.io/tamperos/', mHtml);
+  M.Worker = class {
+    constructor() {
+      this.w = new NodeWorker(path.join(here, 'node_worker_shim.cjs'), { workerData: { machineDir } });
+      this.w.on('message', (d) => this.onmessage && this.onmessage({ data: d }));
+      this.w.on('error', (e) => this.onerror && this.onerror(e));
+    }
+    postMessage(m, t) { this.w.postMessage(m, t); }
+    terminate() { this.w.terminate(); }
+  };
+  M.eval(fs.readFileSync(path.join(machineDir, 'machine.js'), 'utf8'));
+  M.eval(USER);                                      // хост
+  // ---- вкладка-чат ----
+  const docP6 = fs.readFileSync(path.join(docsDir, 'p6_init_var.md'), 'utf8');
+  const chat = `<!doctype html><body><main class="thread">
+    <div class="msg user"><div class="txt">Прогони, пожалуйста, раунд 8.</div></div>
+    <div class="msg bot"><div class="md">
+      <p>Вот документ.</p>
+      <pre><div class="hdr">python <button>Copy</button></div><code>!def raises(fn)
+    try:
+        fn()
+    except Exception:
+        return True
+    return False</code></pre>
+      <p>!init: TIMEOUT = 3, strict = false
+!table: r8-alpha</p>
+      <table><thead><tr><th>#</th><th>слот</th></tr></thead><tbody>
+        <tr><td>1</td><td><code>!?TIMEOUT == 3</code></td></tr>
+        <tr><td>2</td><td><code>!?strict == False</code></td></tr>
+        <tr><td>3</td><td><code>!2 ** 12</code></td></tr>
+        <tr><td>4</td><td><code>!"x" * 4</code></td></tr>
+        <tr><td>5</td><td><code>!journal["a.v"] = prep__r8_alpha__1</code></td></tr></tbody></table>
+      <p>!table: r8-beta</p>
+      <div class="tw"><table><thead><tr><th>#</th><th>слот</th></tr></thead><tbody>
+        <tr><td>1</td><td><code>!?journal["a.v"] == 4096</code></td></tr>
+        <tr><td>2</td><td><code>!?raises(lambda: prep__r8_alpha__1)</code></td></tr>
+        <tr><td>3</td><td><code>!"beta".upper()</code></td></tr>
+        <tr><td>4</td><td><code>!?all(n.startswith("prep__r8_beta") for n in globals() if n.startswith("prep__"))</code></td></tr>
+        <tr><td>5</td><td><code>!journal["b.done"] = True</code></td></tr></tbody></table></div>
+      <p>!table: r8-gamma</p>
+      <table><thead><tr><th>#</th><th>слот</th></tr></thead><tbody>
+        <tr><td>1</td><td><code>!?sorted(journal.keys()) == ["a.v", "b.done"]</code></td></tr>
+        <tr><td>2</td><td><code>!?raises(lambda: prep__r8_alpha__1)</code></td></tr>
+        <tr><td>3</td><td><code>!journal["a.v"] = 1</code></td></tr>
+        <tr><td>4</td><td><code>!?journal["a.v"] == 1</code></td></tr></tbody></table>
+    </div></div>
+    <div class="msg bot"><div class="md"><p>А это блоком кода:</p><pre><code class="language-tvp">${docP6.replace(/&/g, '&amp;').replace(/</g, '&lt;')}</code></pre></div></div>
+  </main></body>`;
+  store.set('tos.auto', { 'chat.example': true });
+  // ждём пульс машины
+  for (let i = 0; i < 120 && !(store.get('tos.hb') && store.get('tos.hb').state === 'ready'); i++) await new Promise((r) => setTimeout(r, 500));
+  console.log('пульс машины:', JSON.stringify(store.get('tos.hb')), '| страница:', M.document.getElementById('state').textContent, '|', M.document.getElementById('host').textContent);
+  const C = tab('chat', 'https://chat.example/c/1', chat);
+  C.__TAMPEROS_TEST__ = true;
+  C.eval(USER);                                      // мост
+  const t = C.__tamperos;
+  const cs = t.clusters();
+  console.log('кластеров:', cs.length, cs.map((c) => c.length));
+  const rootText = t.serialize(t.rootOf(cs[0], cs));
+  console.log("--- 2-й корень ---\n" + t.serialize(t.rootOf(cs[1], cs)) + "\n---", t.rootOf(cs[1], cs).tagName);
+  console.log('--- текст, который мост собрал из отрендеренного ответа ---\n' + rootText + '\n---');
+  let ok = true;
+  for (let i = 0; i < 80; i++) {
+    await new Promise((r) => setTimeout(r, 500));
+    const sums = [...C.document.querySelectorAll('.tos-box')].map((b) => b.shadowRoot.querySelector('.sum').textContent);
+    if (sums.length === 2 && sums.every((s) => /total/.test(s))) {
+      sums.forEach((s, j) => console.log(`--- коробка ${j + 1} ---\n${s}`));
+      ok = /total: 14\/14/.test(sums[0]) && /total: 1\/1/.test(sums[1]);
+      const det = C.document.querySelector('.tos-box').shadowRoot.querySelector('.det').textContent;
+      console.log(det.split('\n').slice(0, 3).join('\n') + '\n…');
+      console.log(ok ? 'E2E OK' : 'E2E FAIL');
+      process.exit(ok ? 0 : 1);
+    }
+  }
+  console.log('E2E FAIL: нет результата; журнал машины:\n' + M.document.getElementById('log').textContent);
+  process.exit(1);
+})();
