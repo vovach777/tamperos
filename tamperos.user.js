@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ТамперОС
 // @namespace    tamperos
-// @version      0.1.5
+// @version      0.2.0
 // @description  Харнесс в браузере: находит ТВП-таблицы в ответах любого чата и гоняет их на машине ТамперОС (Pyodide в отдельной вкладке).
 // @match        *://*/*
 // @noframes
@@ -61,6 +61,7 @@
   // Какие ответы читать: шаблон из настройки tos.capture (RegExp по адресу), иначе сами: text/event-stream,
   // ndjson, или адрес похож на чат-API (/api/…chat|complet|generat|messages|stream…).
   const CAPS = [], CAPS_MAX = 12, CAP_BYTES = 4 << 20;
+  let capWhat = '';
   const capRe = (() => { const v = GM_getValue('tos.capture', ''); try { return v ? new RegExp(v, 'i') : null; } catch (_) { return null; } })();
   const AUTO_URL = /\/api\/|chat|complet|generat|messages|stream|conversation/i;
   function wantCapture(url, ct) {
@@ -199,6 +200,7 @@
         how.push('EventSource');
       }
     } catch (e) { L('перехват EventSource не встал: ' + e); }
+    capWhat = how.join(', ');
     L(`перехват: ${how.join(', ') || 'ничего'}${capRe ? ', шаблон ' + capRe : ', авто'} (${typeof unsafeWindow !== 'undefined' ? 'unsafeWindow' : 'window'})`);
   }
 
@@ -310,6 +312,7 @@
       alert(`Авто-прогон на ${location.host}: ${a[location.host] ? 'включён' : 'выключен'}. Обнови страницу.`);
     });
     GM_registerMenuCommand('ТамперОС: открыть машину', () => GM_openInTab(machineUrl, {active: true}));
+    GM_registerMenuCommand('ТамперОС: окно (показать / спрятать)', () => toggleWin());
     GM_registerMenuCommand('ТамперОС: диагностика', () => showPanel('diag'));
     GM_registerMenuCommand('ТамперОС: анализ страницы', () => showPanel('page'));
     GM_registerMenuCommand('ТамперОС: поток ответов (перехват)', () => showPanel('stream'));
@@ -536,7 +539,7 @@
     }
 
     // ---------- коробка с результатом ----------
-    function makeBox(after) {
+    function makeBox(after, append) {
       const box = document.createElement('div');
       box.className = 'tos-box';
       box.style.cssText = 'all:initial;display:block;margin:6px 0;';
@@ -552,7 +555,7 @@
       </style><div class="w"><b>ТамперОС</b> <button class="go">▶ прогнать ТВП</button><button class="cs" hidden>копировать сводку</button><button class="ca" hidden>копировать всё</button><span class="st"></span>
         <pre class="sum"></pre><details hidden><summary>слоты</summary><pre class="det"></pre></details>
         <details class="sentd" hidden><summary>что мост отправил на машину</summary><pre class="sent"></pre></details></div>`;
-      after.insertAdjacentElement('afterend', box);
+      if (append) after.appendChild(box); else after.insertAdjacentElement('afterend', box);
       return box;
     }
     const q = (box, s) => box.shadowRoot.querySelector(s);
@@ -879,6 +882,126 @@
       return pageText().then((x) => { t.textContent = x; copyOut(x); panel.shadowRoot.querySelector('.st').textContent = 'скопировано в буфер'; });
     }
 
+    // ---------- плавающее окно ----------
+    // Перетаскивается за заголовок, сворачивается в полоску, прячется (вернуть: меню «ТамперОС: окно»).
+    // Положение и состояние запоминаются для каждого сайта. Внутри вживую: перехваченные потоки, документы ТВП
+    // из потоков и со страницы с кнопкой ▶ (прогон не зависит от того, нашлась ли кнопка в DOM), журнал.
+    // Само появляется, только когда пойман поток или найден документ, чтобы не мешать на обычных сайтах.
+    const WKEY = 'tos.win.' + location.host;
+    let win = null, wstate = Object.assign({x: null, y: 80, collapsed: false, hidden: false, tab: 'streams', opened: false}, GM_getValue(WKEY, {}));
+    const saveW = () => GM_setValue(WKEY, wstate);
+    const docBoxes = new Map();   // ключ документа → коробка прогона в окне
+    function toggleWin() {
+      wstate.hidden = !!(win && !wstate.hidden && win.isConnected); wstate.opened = true; saveW();
+      if (!wstate.hidden) { ensureWin(true); renderWin(); } else if (win) win.style.display = 'none';
+    }
+    function ensureWin(force) {
+      if (win && win.isConnected) { win.style.display = wstate.hidden ? 'none' : ''; return win; }
+      if (!force && wstate.hidden) return null;
+      win = document.createElement('div');
+      win.className = 'tos-box';
+      const x = wstate.x == null ? Math.max(0, innerWidth - 470) : wstate.x;
+      win.style.cssText = `all:initial;position:fixed;z-index:2147483647;left:${x}px;top:${wstate.y}px;`;
+      const sh = win.attachShadow({mode: 'open'});
+      sh.innerHTML = `<style>
+        .w{font:12px/1.4 ui-monospace,Menlo,Consolas,monospace;width:450px;max-width:95vw;background:#fff;color:#111;border:2px solid #6a6;border-radius:8px;box-shadow:0 4px 20px #0006;overflow:hidden}
+        @media (prefers-color-scheme: dark){.w{background:#111;color:#cfc}}
+        .hd{cursor:grab;background:#6a6;color:#fff;padding:3px 6px;display:flex;gap:6px;align-items:center;user-select:none;touch-action:none}
+        .hd .t{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+        .hd button{font:inherit;cursor:pointer;background:#fff3;color:#fff;border:0;border-radius:3px;padding:0 6px}
+        .tabs{display:flex;gap:4px;padding:4px 6px;border-bottom:1px solid #8884}
+        .tabs button{font:inherit;cursor:pointer}
+        .tabs button.on{font-weight:bold;text-decoration:underline}
+        .bd{max-height:60vh;overflow:auto;padding:4px 6px}
+        .it{border-bottom:1px dashed #8886;padding:4px 0}
+        .it pre{white-space:pre-wrap;margin:2px 0;max-height:12em;overflow:auto;opacity:.85}
+        .muted{opacity:.6}
+      </style><div class="w"><div class="hd"><span class="t">ТамперОС</span><button class="min" title="свернуть">_</button><button class="cls" title="спрятать (вернуть: меню Tampermonkey → ТамперОС: окно)">×</button></div>
+        <div class="main"><div class="tabs"><button data-t="streams">потоки</button><button data-t="docs">документы ТВП</button><button data-t="log">журнал</button><button class="rep">отчёты…</button></div>
+        <div class="bd"><div class="p streams"></div><div class="p docs"></div><pre class="p log"></pre></div></div></div>`;
+      document.documentElement.appendChild(win);
+      const $ = (c) => sh.querySelector(c), hd = $('.hd');
+      let grab = null;
+      hd.addEventListener('pointerdown', (e) => { if (e.target.tagName === 'BUTTON') return; const r = win.getBoundingClientRect(); grab = [e.clientX - r.left, e.clientY - r.top]; hd.setPointerCapture(e.pointerId); e.preventDefault(); });
+      hd.addEventListener('pointermove', (e) => {
+        if (!grab) return;
+        wstate.x = Math.min(Math.max(0, e.clientX - grab[0]), innerWidth - 60);
+        wstate.y = Math.min(Math.max(0, e.clientY - grab[1]), innerHeight - 24);
+        win.style.left = wstate.x + 'px'; win.style.top = wstate.y + 'px';
+      });
+      const drop = () => { if (grab) { grab = null; saveW(); } };
+      hd.addEventListener('pointerup', drop); hd.addEventListener('pointercancel', drop);
+      $('.min').onclick = () => { wstate.collapsed = !wstate.collapsed; saveW(); renderWin(); };
+      $('.cls').onclick = () => { wstate.hidden = true; saveW(); win.style.display = 'none'; };
+      sh.querySelectorAll('.tabs button[data-t]').forEach((b) => { b.onclick = () => { wstate.tab = b.dataset.t; saveW(); renderWin(); }; });
+      $('.rep').onclick = () => showPanel('page');
+      logSubs.add((line) => { if (win && wstate.tab === 'log' && !wstate.collapsed) { const l = sh.querySelector('.log'); l.textContent += line + '\n'; } });
+      return win;
+    }
+    // документы ТВП, которые видны в перехваченных потоках (блоки ``` со слотами или строки слотов в тексте)
+    function streamDocs() {
+      const out = [];
+      for (const c of CAPS.slice().reverse()) {
+        const text = c.done ? c.text : assemble(c).text;
+        if (!text) continue;
+        let docs = fences(text).filter((f) => RAW_SLOT.test(f));
+        if (!docs.length && RAW_SLOT.test(text)) docs = [text];
+        docs.forEach((d, i) => out.push({key: `s${c.id}.${i}`, doc: d, source: `перехват #${c.id} ${shortUrl(c.url)}${c.done ? '' : ' (поток ещё идёт)'}`, cap: c}));
+      }
+      return out;
+    }
+    const firstLine = (d) => (d.split('\n').find((l) => /!table:/.test(l)) || d.split('\n')[0] || '').trim();
+    function renderWin() {
+      const any = CAPS.length || clusters().length;
+      if (!win && !(any && !wstate.hidden)) return;
+      if (!ensureWin(false)) return;
+      const sh = win.shadowRoot;
+      sh.querySelector('.main').style.display = wstate.collapsed ? 'none' : '';
+      sh.querySelectorAll('.tabs button[data-t]').forEach((b) => b.classList.toggle('on', b.dataset.t === wstate.tab));
+      sh.querySelectorAll('.p').forEach((p) => { p.style.display = p.classList.contains(wstate.tab) ? '' : 'none'; });
+      const cs = clusters(), sd = streamDocs();
+      sh.querySelector('.t').textContent = `ТамперОС · перехват: ${capWhat || 'нет'} · потоков ${CAPS.length} · документов ${sd.length + cs.length} · пульс ${alive() ? hb.state : 'нет'}`;
+      if (wstate.collapsed) return;
+      if (wstate.tab === 'streams') {
+        const box = sh.querySelector('.streams');
+        if (!CAPS.length) { box.innerHTML = ''; const m = document.createElement('div'); m.className = 'muted'; m.textContent = 'Потоков пока нет. Отправь сообщение в чат: если строка не появится, перехват на этом сайте не работает — пришли «ТамперОС: диагностика».'; box.appendChild(m); return; }
+        box.textContent = '';
+        for (const c of CAPS.slice().reverse()) {
+          const it = document.createElement('div'); it.className = 'it';
+          const h = document.createElement('div');
+          h.textContent = `#${c.id} ${c.kind} ${c.method} ${shortUrl(c.url)} · ${c.status} · ${c.chunks.length} кусков, ${c.bytes} байт · ${c.done ? 'готов за ' + c.ms + ' мс' : 'идёт ' + Math.round((Date.now() - c.t0) / 1000) + ' с'}`;
+          const t = document.createElement('pre');
+          const text = c.done ? c.text : assemble(c).text;
+          t.textContent = text.length > 600 ? '…' + text.slice(-600) : text;
+          it.append(h, t); box.appendChild(it);
+        }
+      } else if (wstate.tab === 'docs') {
+        const box = sh.querySelector('.docs');
+        const items = sd.map((x) => ({key: x.key, label: x.source, get: () => ({doc: x.doc, source: x.source}), doc: x.doc}));
+        cs.forEach((c, i) => {
+          const root = rootOf(c, cs);
+          items.push({key: 'd' + i + ':' + serialize(root).length, label: 'страница, документ ' + (i + 1), get: () => pick(root, serialize(root)), doc: serialize(root)});
+        });
+        if (!items.length) { box.textContent = 'Документов ТВП пока не видно ни в потоках, ни на странице.'; return; }
+        const keep = new Set(items.map((x) => x.key));
+        for (const [k, b] of docBoxes) if (!keep.has(k)) { b.remove(); docBoxes.delete(k); }
+        if (box.firstChild && box.firstChild.nodeType === 3) box.textContent = '';
+        for (const x of items) {
+          let b = docBoxes.get(x.key);
+          if (!b) {
+            b = makeBox(box, true);
+            q(b, '.st').textContent = `${x.label}: ${firstLine(x.doc)}`;
+            q(b, '.go').onclick = () => run(b, x.get());
+            docBoxes.set(x.key, b);
+          }
+        }
+      } else if (wstate.tab === 'log') {
+        const l = sh.querySelector('.log');
+        if (!l.textContent) l.textContent = LOG.join('\n') + '\n';
+      }
+    }
+    setInterval(() => { try { renderWin(); } catch (e) { L('окно: ' + e); } }, 1000);
+
     // ---------- наблюдение за страницей ----------
     const state = new WeakMap(); // root → {box, text, timer}
     let lastScan = 0, lastCount = -1;
@@ -922,6 +1045,6 @@
 
     function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
     // для тестов
-    if (window.__TAMPEROS_TEST__) window.__tamperos = {serialize, clusters, rootOf, markers, diagText, pageText, streamText, showPanel, startRec, stopRec, CAPS, pick};
+    if (window.__TAMPEROS_TEST__) window.__tamperos = {serialize, clusters, rootOf, markers, diagText, pageText, streamText, showPanel, startRec, stopRec, CAPS, pick, renderWin, toggleWin, getWin: () => win, wstate: () => wstate};
   }
 })();

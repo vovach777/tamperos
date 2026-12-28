@@ -37,6 +37,8 @@ function runUserscript(w, src) {
   const f = new w.Function('window', ...gm, src);
   f(sandboxWin, ...gm.map((k) => w[k]));
 }
+// коробки прогонов на странице (окно ТамперОС и панель отчётов — тоже .tos-box, но без .sum)
+const runBoxes = (doc) => [...doc.querySelectorAll('.tos-box')].filter((b) => b.shadowRoot && b.shadowRoot.querySelector('.sum'));
 function tab(name, url, html) {
   const dom = new JSDOM(html, { url, runScripts: 'outside-only', pretendToBeVisual: true });
   const w = dom.window;
@@ -82,7 +84,7 @@ async function lossySite(ok) {
   let sums = [];
   for (let i = 0; i < 60 && !(sums.length === 2 && sums.every((x) => /total/.test(x))); i++) {
     await new Promise((r) => setTimeout(r, 500));
-    sums = [...Z.document.querySelectorAll('.tos-box')].map((b) => b.shadowRoot.querySelector('.sum').textContent);
+    sums = runBoxes(Z.document).map((b) => b.shadowRoot.querySelector('.sum').textContent);
   }
   console.log('--- сайт с потерями ---\n' + sums.join('\n---\n'));
   const sum = sums.find((x) => /r8-alpha/.test(x)) || '', old = sums.find((x) => !/r8-alpha/.test(x)) || '';
@@ -95,7 +97,7 @@ async function lossySite(ok) {
   ok = ok && c7 && c8;
   // кнопка «копировать сводку» у прогона: в буфер идут только 📊 и провалы
   let clip = ''; Z.__clipSink = (t) => { clip = t; };
-  const boxes = [...Z.document.querySelectorAll('.tos-box')];
+  const boxes = runBoxes(Z.document);
   const r8box = boxes.find((b) => /r8-alpha/.test(b.shadowRoot.querySelector('.sum').textContent));
   r8box.shadowRoot.querySelector('.cs').click();
   const c9 = /^📊 \[r8-alpha\] passed 5\/5/.test(clip) && !/источник/.test(clip);
@@ -110,7 +112,28 @@ async function lossySite(ok) {
   console.log(st.split('\n').filter((l) => /^===|формат|разница|\[-/.test(l)).slice(0, 8).join('\n'));
   const c6 = /формат: sse/.test(st) && /разница поток → экран, \d+ мест/.test(st) && /⟦0 \+\d+мс⟧/.test(st);
   console.log((c6 ? 'OK   ' : 'FAIL ') + 'диагностика потока: сырой поток с границами кусков, sse, разница с экраном');
-  return ok && c5 && c6;
+  // плавающее окно: сайт вообще не показал документ (только поток), прогон из окна
+  const Y = tab('blind', 'https://blind.example/chat', '<!doctype html><body><div class="messages"></div></body>');
+  Y.__TAMPEROS_TEST__ = true; Y.TextDecoder = TextDecoder; Y.fetch = Z.fetch;
+  runUserscript(Y, USER);
+  const r2 = await Y.fetch('/api/chat', { method: 'POST' }); const rd2 = r2.body.getReader(); for (;;) { const { done } = await rd2.read(); if (done) break; }
+  const ty = Y.__tamperos;
+  await new Promise((r) => setTimeout(r, 1500));
+  const w = ty.getWin();
+  const c11 = !!w && /потоков 1/.test(w.shadowRoot.querySelector('.t').textContent) && /перехват: fetch/.test(w.shadowRoot.querySelector('.t').textContent);
+  console.log((c11 ? 'OK   ' : 'FAIL ') + 'окно появилось само, когда пойман поток: ' + (w ? w.shadowRoot.querySelector('.t').textContent : 'нет окна'));
+  w.shadowRoot.querySelector('.tabs button[data-t="docs"]').click();
+  await new Promise((r) => setTimeout(r, 1200));
+  const db = w.shadowRoot.querySelector('.docs .tos-box');
+  db.shadowRoot.querySelector('.go').click();
+  let ws = '';
+  for (let i = 0; i < 60 && !/total/.test(ws); i++) { await new Promise((r) => setTimeout(r, 500)); ws = db.shadowRoot.querySelector('.sum').textContent; }
+  const c12 = /total: 14\/14/.test(ws) && /источник: перехват #1/.test(ws) && Y.document.querySelectorAll('pre').length === 0;
+  console.log((c12 ? 'OK   ' : 'FAIL ') + 'на странице документа нет вовсе, прогон из окна по потоку: ' + (ws.split('\n').find((l) => /total/.test(l)) || ws));
+  w.shadowRoot.querySelector('.min').click();
+  const c13 = w.shadowRoot.querySelector('.main').style.display === 'none' && ty.wstate().collapsed === true && store.get('tos.win.blind.example').collapsed === true;
+  console.log((c13 ? 'OK   ' : 'FAIL ') + 'окно сворачивается, состояние запомнено для сайта');
+  return ok && c5 && c6 && c11 && c12 && c13;
 }
 
 (async () => {
@@ -183,11 +206,11 @@ async function lossySite(ok) {
   let ok = true;
   for (let i = 0; i < 80; i++) {
     await new Promise((r) => setTimeout(r, 500));
-    const sums = [...C.document.querySelectorAll('.tos-box')].map((b) => b.shadowRoot.querySelector('.sum').textContent);
+    const sums = runBoxes(C.document).map((b) => b.shadowRoot.querySelector('.sum').textContent);
     if (sums.length === 2 && sums.every((s) => /total/.test(s))) {
       sums.forEach((s, j) => console.log(`--- коробка ${j + 1} ---\n${s}`));
       ok = /total: 14\/14/.test(sums[0]) && /total: 1\/1/.test(sums[1]);
-      const det = C.document.querySelector('.tos-box').shadowRoot.querySelector('.det').textContent;
+      const det = runBoxes(C.document)[0].shadowRoot.querySelector('.det').textContent;
       console.log(det.split('\n').slice(0, 3).join('\n') + '\n…');
       // --- диагностика, анализ страницы, сохранение в /home, запись изменений ---
       const diag = t.diagText();
