@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ТамперОС
 // @namespace    tamperos
-// @version      0.1.4
+// @version      0.1.5
 // @description  Харнесс в браузере: находит ТВП-таблицы в ответах любого чата и гоняет их на машине ТамперОС (Pyodide в отдельной вкладке).
 // @match        *://*/*
 // @noframes
@@ -881,14 +881,21 @@
 
     // ---------- наблюдение за страницей ----------
     const state = new WeakMap(); // root → {box, text, timer}
+    let lastScan = 0, lastCount = -1;
     function scan() {
+      lastScan = Date.now();
+      try { scanOnce(); } catch (e) { L('ошибка поиска ТВП на странице: ' + (e && e.stack || e)); }
+    }
+    function scanOnce() {
       const cs = clusters();
+      if (cs.length !== lastCount) { L(`на странице документов ТВП: ${cs.length} (маркеров ${cs.reduce((a, c) => a + c.length, 0)})`); lastCount = cs.length; }
       for (const c of cs) {
         const root = rootOf(c, cs);
         const text = serialize(root);
         let st = state.get(root);
         if (!st) { st = {box: null, text: null, ran: null, firstSeen: Date.now(), changedAt: 0}; state.set(root, st); }
         if (!st.box || !st.box.isConnected) {
+          if (st.box) L('сайт убрал кнопку ТамперОС (перерисовал ответ), ставлю снова');
           const anchor = root.tagName === 'PRE' ? root : c[c.length - 1];
           st.box = makeBox(anchor);
           q(st.box, '.go').onclick = () => { st.ran = st.text; run(st.box, pick(root, st.text)); };
@@ -906,7 +913,10 @@
     let pending = null;
     new MutationObserver((muts) => {
       if (muts.every((m) => isOurs(m.target.nodeType === 1 ? m.target : m.target.parentElement || document.body))) return;
-      clearTimeout(pending); pending = setTimeout(scan, 700);
+      // Ждём 700 мс тишины, но не дольше 2 с: на странице может что-то меняться без конца
+      // (таймер, анимация, «печатает…»), и тогда без этого поиск не запустился бы никогда.
+      clearTimeout(pending);
+      if (Date.now() - lastScan > 2000) scan(); else pending = setTimeout(scan, 700);
     }).observe(document.body, {childList: true, subtree: true, characterData: true});
     scan();
 
