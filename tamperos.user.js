@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ТамперОС
 // @namespace    tamperos
-// @version      0.4.6
+// @version      0.4.7
 // @description  Харнесс в браузере: своя машина (Pyodide) прямо на странице чата; находит ТВП в ответах, гоняет и петлёй отдаёт результат модели.
 // @match        *://*/*
 // @noframes
@@ -67,8 +67,8 @@
   let capHook = null;   // мост подписывается: новый кусок / поток закончился → окно и hx, без опроса
   function finishCap(c, err) {
     c.done = true; c.error = err ? String(err) : null; c.ms = Date.now() - c.t0;
-    const a = assemble(c); c.format = a.format; c.text = a.text;
-    L(`поток #${c.id} ${c.kind} ${c.method} ${shortUrl(c.url)}: ${c.status} ${c.ct || '?'}, ${c.chunks.length} кусков, ${c.bytes} байт, ${c.ms} мс, формат ${c.format}, текст ${c.text.length} симв.${c.error ? ', ошибка ' + c.error : ''}`);
+    const a = assemble(c); c.format = a.format; c.text = a.text; c.finish = a.finish || null;
+    L(`поток #${c.id} ${c.kind} ${c.method} ${shortUrl(c.url)}: ${c.status} ${c.ct || '?'}, ${c.chunks.length} кусков, ${c.bytes} байт, ${c.ms} мс, формат ${c.format}, текст ${c.text.length} симв.${c.finish ? ', конец: ' + c.finish : ''}${c.error ? ', ошибка ' + c.error : ''}`);
     if (capHook) try { capHook(c, true); } catch (_) {}
   }
   const shortUrl = (u) => { try { const x = new URL(u, location.href); return x.host + x.pathname; } catch (_) { return String(u).slice(0, 80); } };
@@ -87,6 +87,14 @@
     for (const f of pick) { try { const v = f(); if (typeof v === 'string') return v; } catch (_) {} }
     return null;
   }
+  // Почему поток закончился, если API это говорит: 'length'/'max_tokens' = ответ оборван по лимиту длины.
+  function finishOf(o) {
+    try {
+      const c = o.choices && o.choices[0];
+      return (c && c.finish_reason) || o.stop_reason || (o.delta && o.delta.stop_reason) || o.done_reason ||
+        (o.candidates && o.candidates[0] && o.candidates[0].finishReason) || (o.message && o.message.stop_reason) || null;
+    } catch (_) { return null; }
+  }
   // Сборка: SSE (строки data:), иначе NDJSON (по JSON на строку), иначе как есть.
   function assemble(c) {                // кэш по числу кусков: окно и hx спрашивают часто, а поток не изменился
     if (c._an === c.chunks.length && c._ac) return c._ac;
@@ -96,18 +104,20 @@
     const raw = c.chunks.map((x) => x.text).join('');
     const lines = raw.split(/\r?\n/);
     const data = lines.filter((l) => l.startsWith('data:')).map((l) => l.slice(5).replace(/^ /, ''));
+    let finish = null;
     const fromJson = (arr) => {
       let out = '', hits = 0, plain = 0;
       for (const d of arr) {
         if (!d || d === '[DONE]') continue;
         let o; try { o = JSON.parse(d); } catch (_) { out += d; plain++; continue; }
         const v = deltaOf(o); if (v != null) { out += v; hits++; }
+        const f = finishOf(o); if (f) finish = f;
       }
       return {out, hits, plain};
     };
-    if (data.length) { const r = fromJson(data); return {format: `sse (${data.length} data:, json ${r.hits}, текст ${r.plain})`, text: r.out}; }
+    if (data.length) { const r = fromJson(data); return {format: `sse (${data.length} data:, json ${r.hits}, текст ${r.plain})`, text: r.out, finish}; }
     const nd = lines.filter((l) => /^\s*\{/.test(l));
-    if (nd.length && nd.length >= lines.filter((l) => l.trim()).length * 0.8) { const r = fromJson(nd); if (r.hits) return {format: `ndjson (${nd.length} строк, json ${r.hits})`, text: r.out}; }
+    if (nd.length && nd.length >= lines.filter((l) => l.trim()).length * 0.8) { const r = fromJson(nd); if (r.hits) return {format: `ndjson (${nd.length} строк, json ${r.hits})`, text: r.out, finish}; }
     try { const v = deltaOf(JSON.parse(raw)); if (v != null) return {format: 'json', text: v}; } catch (_) {}
     return {format: 'сырой текст', text: raw};
   }
@@ -588,7 +598,7 @@
       const el = inputBox(), b = el && sendBtn(el);
       return [`поле ввода [${selSrc('input')}]: ${el ? hxPath(el) : 'НЕ НАЙДЕНО (ищу ' + sel('input') + ')'}`,
         `кнопка «отправить» [${selSrc('send')}]: ${b ? hxPath(b) + `  «${label(b).slice(0, 40)}»` : el ? 'не найдена — отправка нажатием Enter в поле' : '—'}`,
-        ...['assistant', 'user', 'stop'].map((k) => `${SEL_NAMES[k]} [${selSrc(k)}]: найдено ${qsa(sel(k)).length}${badSel(sel(k)) ? ' — НЕВЕРНЫЙ СЕЛЕКТОР' : ''}${selSite[k] ? ' · ' + selSite[k] : ''}`)];
+        ...['assistant', 'user', 'stop', 'cont'].map((k) => `${SEL_NAMES[k]} [${selSrc(k)}]: найдено ${qsa(sel(k)).length}${badSel(sel(k)) ? ' — НЕВЕРНЫЙ СЕЛЕКТОР' : ''}${selSite[k] ? ' · ' + selSite[k] : ''}`)];
     }
     function showInputs() {
       unmark();
@@ -1047,7 +1057,7 @@
         if (!l.textContent) l.textContent = LOG.join('\n') + '\n';
       }
     }
-    capHook = (c, fin) => { wantRender(); if (fin) { hxKick(0); tlKick(0); } };
+    capHook = (c, fin) => { wantRender(); if (fin) { hxKick(0); tlKick(600); } };   // 600 мс: сайт дорисует «Продолжить»
 
     // ---------- харнесс hx в чате (как мост hx, но исполнитель — машина в браузере, без сервера) ----------
     // Порядок тот же, что у hx_bridge.user.js: New берёт цель из поля ввода, создаёт сессию и вставляет стартовый текст
@@ -1072,9 +1082,12 @@
       assistant: '.msg-assistant, [data-message-author-role="assistant"], [data-role="assistant"], [data-testid*="assistant"], .message.assistant, .assistant-message',
       user: '.msg-user, [data-message-author-role="user"], [data-role="user"], [data-testid*="user-message"], .message.user, .user-message',
       stop: 'button[aria-label*="Stop" i], button[data-testid*="stop" i], button[title*="Stop" i], button[aria-label*="Стоп" i], button[title*="Стоп" i]',
+      cont: '',                                       // общее правило — кнопка «Продолжить/Continue» в последнем ответе модели
     };
-    const SEL_NAMES = {input: 'поле ввода', send: 'кнопка «отправить»', assistant: 'сообщения модели', user: 'сообщения человека', stop: 'кнопка «стоп» генерации'};
-    const SITE_ADAPTERS = {};                        // {host: {input, send, assistant, user, stop}} — пока нет ни одного
+    const SEL_NAMES = {input: 'поле ввода', send: 'кнопка «отправить»', assistant: 'сообщения модели', user: 'сообщения человека', stop: 'кнопка «стоп» генерации', cont: 'кнопка «Продолжить» оборванного ответа'};
+    const SITE_ADAPTERS = {                          // встроенные адаптеры по хосту
+      'oxalpha.com': {cont: '.ox-continue-btn'},     // по живому анализу страницы 2026-12-29: div.ox-continue-bar > button.ox-continue-btn
+    };
     const SELK = 'tos.sel.' + location.host;
     let selSite = GM_getValue(SELK, {});
     const sel = (k) => selSite[k] || (SITE_ADAPTERS[location.host] || {})[k] || SELX_GEN[k];
@@ -1520,7 +1533,7 @@ os.listdir('.')</textarea><button class="run">выполнить Python</button>
       const goal = (tl.goal || readInput()).trim();
       if (!tlPaste(TL_PROMPT(goal), tl.send)) return;
       sNew(goal); sLog('sent', {what: 'стартовый промпт', text: TL_PROMPT(goal)});
-      tl.on = true; tl.steps = 0; tl.limit = false; tl.ask = false; tl.wait = false; tl.reminds = 0; tl.seen = tl.stepped = '';
+      tl.on = true; tl.steps = 0; tl.limit = false; tl.ask = false; tl.wait = false; tl.reminds = 0; tl.cont = null; tl.seen = tl.stepped = '';
       tlSay(tl.send ? 'стартовый промпт отправлен, жду ответ модели' : 'стартовый промпт в поле ввода: отправь его');
     }
     // После DONE петля не выключается, а ждёт тебя: напишешь в этот чат сам (новая цель, уточнение) — это
@@ -1591,7 +1604,7 @@ os.listdir('.')</textarea><button class="run">выполнить Python</button>
       const live = cs.find((c) => !c.done);
       if (live) { tlSay(`жду конца ответа: поток #${live.id} идёт, ${assemble(live).text.length} симв.`); return; }
       const c = tlStreamReply();
-      if (c) { tl.lastCap = Math.max(...cs.map((x) => x.id)); return tlStep(c.text, `поток #${c.id}`); }
+      if (c) { tl.lastCap = Math.max(...cs.map((x) => x.id)); return tlReply(c.text, `поток #${c.id}`, c); }
       const bad = cs.find((x) => (x.status || 0) >= 400);
       if (bad) { tl.lastCap = Math.max(...cs.map((x) => x.id)); tlStop(`сайт ответил ${bad.status} на запрос модели (${shortUrl(bad.url)}): ${cut((bad.text || '').trim(), 120)}`); return; }
       if (CAPS.length) { if (Date.now() - tl.sentAt > 1500) tlSay('жду ответ модели (потока после отправки ещё нет)'); return; }
@@ -1602,7 +1615,68 @@ os.listdir('.')</textarea><button class="run">выполнить Python</button>
       if (now !== tl.seen) { tl.seen = now; tlSay('жду, пока ответ на экране перестанет меняться'); tlKick(2000); return; }   // ответ мог ещё расти
       if (now === tl.stepped) return;
       tl.stepped = now;
-      viaCopy(copyBtnFor(el)).then((raw) => tlStep(raw || serialize(el), raw ? 'кнопка Copy сайта' : 'разметка экрана'));
+      viaCopy(copyBtnFor(el)).then((raw) => tlReply(raw || serialize(el), raw ? 'кнопка Copy сайта' : 'разметка экрана', null));
+    }
+    // ---- обрыв ответа по лимиту длины: «Продолжить» и склейка, документ гоняем только по целому ответу ----
+    const TL_MAX_CONT = 3;
+    const tlClicked = new WeakSet();   // уже нажатые «Продолжить» (если сайт оставил кнопку на месте, второй раз не считаем обрывом)
+    const CONT_LABEL = /^\s*(продолжить|продолжить генерацию|continue|continue generating)\s*$/i;
+    const LIMIT_TEXT = /reached the length limit|length limit|достигнут лимит длины|ответ обрезан по длине/i;
+    function contBtn() {
+      const la = lastOfSel(sel('assistant'));
+      const s = sel('cont');
+      const inLast = (b) => !la || la.contains(b);
+      if (s) { const b = qsa(s).filter((x) => !x.disabled && inLast(x)); if (b.length) return b[b.length - 1]; }
+      if (!la) return null;
+      return Array.from(la.querySelectorAll('button,[role=button]')).filter((b) => !isOurs(b) && !b.disabled && CONT_LABEL.test(label(b))).pop() || null;
+    }
+    function tlTruncated(text, cap) {
+      if (cap && cap.finish && /^(length|max_tokens|max_output_tokens|model_length)$/i.test(cap.finish)) return 'конец потока: ' + cap.finish;
+      const b = contBtn();
+      if (b && !tlClicked.has(b)) return 'в ответе кнопка «Продолжить»';
+      const la = lastOfSel(sel('assistant'));
+      if (LIMIT_TEXT.test(String(text).slice(-400)) || (la && la !== tl.truncEl && LIMIT_TEXT.test((la.textContent || '').slice(-400)))) return 'в конце ответа сказано про лимит длины';
+      return '';
+    }
+    // Шов: служебную строку про лимит убираем; если обрыв пришёлся внутрь блока кода, а продолжение снова
+    // открывает блок (```lang), лишнее открытие выкидываем; середина строки склеивается как есть.
+    function tlGlue(parts) {
+      const clean = (t) => String(t).replace(/\n?[>\s]*⚠?\uFE0F?\s*The response reached the length limit[^\n]*\n?\s*$/i, '');
+      let out = clean(parts[0]);
+      for (const p0 of parts.slice(1)) {
+        let p = clean(p0);
+        const open = ((out.match(/^\s*(```|~~~)/gm) || []).length % 2) === 1;
+        if (open) p = p.replace(/^\s*(```|~~~)[^\n]*\n/, '');
+        out += p;
+      }
+      return out;
+    }
+    function tlReply(text, how, cap) {
+      const trunc = tlTruncated(text, cap);
+      if (trunc) {
+        tl.cont = tl.cont || {parts: [], hows: []};
+        tl.cont.parts.push(text); tl.cont.hows.push(how);
+        const n = tl.cont.parts.length;
+        sLog('reply', {how: `${how}, оборван по длине (${trunc}), часть ${n}`, text});
+        if (n > TL_MAX_CONT) { tl.cont = null; tlStop(`ответ оборван по длине ${n} раз подряд — стоп (${trunc})`); return; }
+        const btn = contBtn();
+        tl.sentAt = Date.now(); tl.lastCap = CAPS.length ? CAPS[CAPS.length - 1].id : 0; tl.seen = tl.stepped = '';
+        let via;
+        tl.truncEl = lastOfSel(sel('assistant'));
+        if (btn && !tlClicked.has(btn)) { tlClicked.add(btn); btn.click(); via = 'нажал «Продолжить»'; }
+        else if (tlPaste('continue', true)) via = 'отправил «continue»';
+        else { tl.cont = null; tlStop('ответ оборван по длине, а продолжить нечем: нет ни кнопки, ни поля ввода'); return; }
+        sLog('note', {text: `обрыв по длине (${trunc}) → продолжение ${n}: ${via}`});
+        tlSay(`ответ оборван по длине → продолжение ${n}/${TL_MAX_CONT}: ${via}, жду`);
+        return;
+      }
+      if (tl.cont) {
+        const parts = tl.cont.parts.concat([text]), hows = tl.cont.hows.concat([how]);
+        tl.cont = null;
+        sLog('note', {text: `склеил ответ из ${parts.length} частей (${hows.join(' + ')})`});
+        return tlStep(tlGlue(parts), hows.join(' + ') + ', склеено');
+      }
+      return tlStep(text, how);
     }
     // Ответ без документа: короткое напоминание формата модели (не больше двух подряд), потом ждём тебя.
     const TL_REMIND = 'В твоём ответе нет документа ТВП, машине нечего выполнять. Напоминаю формат: весь документ одним блоком кода; !table: имя перед таблицей; слот — ячейка с кодом в обратных кавычках: `!выражение` или `!?проверка`; многострочное — в !def имя() без двоеточия. Если цель уже достигнута — напиши слово DONE и итог списком, документ тогда не нужен.';

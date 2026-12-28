@@ -345,6 +345,57 @@ async function winGeom(ok) {
   console.log((c2 && c3 ? 'OK   ' : 'FAIL ') + '«□» разворачивает окно и возвращает обычный размер');
   return ok && c1 && c2 && c3;
 }
+// 0.4.7: ответ оборван по лимиту длины (как на oxalpha 2026-12-29): поток с finish_reason=length, в ответе
+// div.ox-continue-bar > button.ox-continue-btn. Петля жмёт «Продолжить», склеивает части (обрыв внутри блока кода,
+// продолжение снова открывает ```tvp) и только потом гоняет документ.
+async function tvpCont(ok) {
+  const X = tab('oxlike', 'https://oxalpha.com/chat', '<!doctype html><body><div class="messages-col"></div><div class="input-box"><textarea></textarea></div></body>');
+  X.__TAMPEROS_TEST__ = true; X.TextDecoder = TextDecoder;
+  const parts = [
+    { text: 'Проверяю длинный документ.\n```tvp\n!table: big\n| что | слот |\n|---|---|\n| 1 | `!?1 == 1` |\n| 2 | `!?2 ==', finish: 'length' },
+    { text: '```tvp\n 2` |\n| 3 | `!?3 == 3` |\n```\nГотово.', finish: 'stop' },
+    { text: 'DONE\n- 3 проверки', finish: 'stop' },
+  ];
+  let turn = 0; const seen = []; const col = X.document.querySelector('.messages-col');
+  async function ask(userText) {
+    if (userText != null) { seen.push(userText); const u = X.document.createElement('div'); u.className = 'msg msg-user'; u.textContent = userText; col.appendChild(u); }
+    const res = await X.fetch('/api/chat', { method: 'POST' }); const rd = res.body.getReader(); let all = '';
+    for (;;) { const { done, value } = await rd.read(); if (done) break; all += new TextDecoder().decode(value); }
+    const p = parts[turn - 1];
+    const a = X.document.createElement('div'); a.className = 'msg msg-assistant'; a.setAttribute('data-ox-cont', p.finish === 'length' ? '1' : '');
+    a.innerHTML = '<div class="msg-content"><div class="prose"></div></div>'; a.querySelector('.prose').textContent = p.text;
+    if (p.finish === 'length') {
+      a.querySelector('.msg-content').insertAdjacentHTML('beforeend', '<blockquote>⚠️ The response reached the length limit. Reply <b>continue</b> to get the rest.</blockquote><div class="ox-continue-bar"><button type="button" class="ox-continue-btn">Продолжить</button></div>');
+      a.querySelector('.ox-continue-btn').addEventListener('click', () => { seen.push('[кнопка «Продолжить»]'); ask(null); });
+    }
+    col.appendChild(a);
+  }
+  X.fetch = async () => {
+    const p = parts[Math.min(turn, parts.length - 1)]; turn++;
+    const enc = new TextEncoder();
+    const body = new ReadableStream({ async start(ctl) {
+      for (let i = 0; i < p.text.length; i += 20) { ctl.enqueue(enc.encode('data: ' + JSON.stringify({ choices: [{ delta: { content: p.text.slice(i, i + 20) }, finish_reason: null }] }) + '\n\n')); await new Promise((r) => setTimeout(r, 3)); }
+      ctl.enqueue(enc.encode('data: ' + JSON.stringify({ choices: [{ delta: {}, finish_reason: p.finish }] }) + '\n\n'));
+      ctl.enqueue(enc.encode('data: [DONE]\n\n')); ctl.close();
+    } });
+    return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  };
+  runUserscript(X, USER);
+  const ta = X.document.querySelector('textarea');
+  ta.addEventListener('keydown', (e) => { if (e.key === 'Enter') { const v = ta.value; ta.value = ''; ask(v); } });
+  const L = X.__tamperos_tl;
+  L.tl.goal = 'длинный документ';
+  L.tlStart();
+  let st = '';
+  for (let i = 0; i < 100 && !/DONE/.test(st); i++) { await new Promise((r) => setTimeout(r, 300)); st = L.tl.status; }
+  const rep = seen.find((x) => /📊 total/.test(x)) || '';
+  const se = (await X.__tamperos_s.sAll()).find((x) => x.goal === 'длинный документ') || { events: [] };
+  const notes = se.events.filter((e) => e.kind === 'note').map((e) => e.text);
+  const c1 = seen[1] === '[кнопка «Продолжить»]' && /📊 total: 3\/3/.test(rep) && /DONE/.test(st) &&
+    notes.some((n) => /обрыв по длине \(конец потока: length\) → продолжение 1: нажал «Продолжить»/.test(n)) && notes.some((n) => /склеил ответ из 2 частей/.test(n));
+  console.log((c1 ? 'OK   ' : 'FAIL ') + `обрыв по длине: нажал «Продолжить», склеил 2 части, документ 3/3; модели ушло: ${seen.map((x) => x.slice(0, 30).replace(/\n/g, ' ')).join(' | ')}`);
+  return ok && c1;
+}
 async function lazyKernel(ok) {
   const P = tab('quiet', 'https://quiet.example/', '<!doctype html><body><p>обычный сайт</p><pre><code>!table: t\n| 1 | `!?1 == 1` |</code></pre><div class="ans"><p>!table: pipes</p><table><tr><th>#</th><th>слот</th></tr><tr><td>1</td><td><code>!?"a|b".split("|") == ["a", "b"]</code></td></tr></table></div></body>');
   P.__TAMPEROS_TEST__ = true;
@@ -545,6 +596,7 @@ async function lossySite(ok) {
       ok = (await tvpLoop(ok));
       ok = (await tvpFinal(ok));
       ok = (await tvpLimit(ok));
+      ok = (await tvpCont(ok));
       ok = (await lazyKernel(ok));
       ok = (await siteSelectors(ok));
       ok = (await winGeom(ok));
