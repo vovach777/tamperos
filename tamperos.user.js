@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ТамперОС
 // @namespace    tamperos
-// @version      0.1.0
+// @version      0.1.1
 // @description  Харнесс в браузере: находит ТВП-таблицы в ответах любого чата и гоняет их на машине ТамперОС (Pyodide в отдельной вкладке).
 // @match        *://*/*
 // @noframes
@@ -13,6 +13,10 @@
 // @grant        GM_removeValueChangeListener
 // @grant        GM_openInTab
 // @grant        GM_registerMenuCommand
+// @grant        GM_setClipboard
+// @grant        GM_listValues
+// @grant        GM_info
+// @grant        unsafeWindow
 // ==/UserScript==
 //
 // Один скрипт, две роли:
@@ -37,11 +41,21 @@
     here.startsWith(machineUrl.replace(/[?#].*$/, ''));
   const rid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 
+  // Журнал диагностики: в консоль с префиксом [tamperos] и в кольцевой буфер этой вкладки.
+  const LOG = [], LOG_MAX = 400, logSubs = new Set();
+  function L(msg) {
+    const line = `${new Date().toISOString().slice(11, 23)} ${msg}`;
+    LOG.push(line); if (LOG.length > LOG_MAX) LOG.shift();
+    console.log('[tamperos]', msg);
+    for (const f of logSubs) try { f(line); } catch (_) {}
+  }
+
   GM_registerMenuCommand('ТамперОС: адрес машины…', () => {
     const v = prompt('Адрес страницы машины ТамперОС', GM_getValue('tos.machineUrl', DEFAULT_MACHINE));
     if (v) { GM_setValue('tos.machineUrl', v.trim()); alert('Сохранено. Обнови страницы, чтобы скрипт взял новый адрес.'); }
   });
 
+  L(`старт ${typeof GM_info !== 'undefined' ? 'v' + GM_info.script.version : ''} роль=${isMachine ? 'хост' : 'мост'} адрес машины=${machineUrl}`);
   if (isMachine) host(); else bridge();
 
   // ===================================================================== ХОСТ
@@ -50,12 +64,22 @@
     let pageState = 'loading', leader = false;
     const seen = new Set();
     const toPage = (o) => window.postMessage(JSON.stringify(o), location.origin);
+    // Журнал хоста идёт ещё и в «Журнал» на странице машины.
+    logSubs.add((line) => toPage({tos: 'log', text: line}));
 
+    // ВАЖНО: не сравнивать e.source с window. В Tampermonkey с @grant скрипт живёт в песочнице,
+    // его window — обёртка, а e.source — настоящее окно страницы, они никогда не равны.
+    // Из-за этого v0 выкидывал все ответы страницы, и мост висел на «машина считает…».
     window.addEventListener('message', (e) => {
-      if (e.source !== window || typeof e.data !== 'string' || !e.data.startsWith('{"tos"')) return;
+      if (e.origin !== location.origin || typeof e.data !== 'string' || !e.data.startsWith('{"tos"')) return;
       let m; try { m = JSON.parse(e.data); } catch (_) { return; }
-      if (m.tos === 'state') pageState = m.state;
-      else if (m.tos === 'res') sendRes(m.id, m.ok ? {ok: true, result: m.result} : {ok: false, error: m.error});
+      if (m.tos === 'state') {
+        if (m.state !== pageState) L(`страница: ${pageState} → ${m.state}`);
+        pageState = m.state;
+      } else if (m.tos === 'res') {
+        L(`страница ответила на ${m.id}: ${m.ok ? 'ok' : 'ошибка ' + m.error}`);
+        sendRes(m.id, m.ok ? {ok: true, result: m.result} : {ok: false, error: m.error});
+      }
     });
     const hello = setInterval(() => toPage({tos: 'hello'}), 500);
     toPage({tos: 'hello'});
@@ -64,10 +88,13 @@
     function beat() {
       const hb = GM_getValue('tos.hb', null);
       if (!hb || hb.host === hostId || Date.now() - hb.t > HB_FRESH_MS) {
-        if (!leader) console.log('[tamperos] эта вкладка — машина');
+        if (!leader) L(`эта вкладка — машина (host=${hostId})`);
         leader = true;
         GM_setValue('tos.hb', {host: hostId, t: Date.now(), state: pageState});
-      } else leader = false;
+      } else {
+        if (leader) L(`главной стала другая вкладка-машина (host=${hb.host}), эта ждёт`);
+        leader = false;
+      }
       if (pageState !== 'loading') clearInterval(hello);
       document.title = (leader ? '' : '(запасная) ') + 'ТамперОС — ' + pageState;
     }
@@ -78,16 +105,20 @@
     });
 
     GM_addValueChangeListener('tos.req', (name, oldV, req) => {
-      if (!leader || !req || !req.id || seen.has(req.id)) return;
+      if (!req || !req.id) return;
+      if (!leader) return L(`запрос ${req.id} пропущен: эта вкладка запасная`);
+      if (seen.has(req.id)) return L(`запрос ${req.id} (попытка ${req.try}) уже взят`);
       seen.add(req.id);
+      L(`запрос ${req.id} с ${req.from}: ${req.kind}, ${String(req.doc || '').length} симв., попытка ${req.try}; ack → страница`);
       GM_setValue('tos.res.' + req.id, {phase: 'ack', host: hostId, t: Date.now()});
-      toPage({tos: 'req', id: req.id, kind: req.kind, doc: req.doc, from: req.from});
+      toPage({tos: 'req', id: req.id, kind: req.kind, doc: req.doc, from: req.from, path: req.path});
     });
 
     function sendRes(id, obj) {
       const s = JSON.stringify(obj);
-      if (s.length <= CHUNK) { GM_setValue('tos.res.' + id, {phase: 'done', ...obj}); return; }
+      if (s.length <= CHUNK) { GM_setValue('tos.res.' + id, {phase: 'done', ...obj}); L(`ответ ${id} записан в tos.res.${id}, ${s.length} симв.`); return; }
       const n = Math.ceil(s.length / CHUNK);
+      L(`ответ ${id}: ${s.length} симв., кусками ×${n}`);
       for (let i = 0; i < n; i++) GM_setValue(`tos.res.${id}.${i}`, s.slice(i * CHUNK, (i + 1) * CHUNK));
       GM_setValue('tos.res.' + id, {phase: 'done', n});
     }
@@ -96,7 +127,12 @@
   // ===================================================================== МОСТ
   function bridge() {
     let hb = GM_getValue('tos.hb', null);
-    GM_addValueChangeListener('tos.hb', (n, o, v) => { hb = v; });
+    L(`пульс при старте: ${hb ? `host=${hb.host} state=${hb.state} возраст=${Date.now() - hb.t} мс` : 'нет'}`);
+    GM_addValueChangeListener('tos.hb', (n, o, v) => {
+      if (!v) L('пульс снят (машина закрылась)');
+      else if (!hb || hb.host !== v.host || hb.state !== v.state) L(`пульс: host=${v.host} state=${v.state}`);
+      hb = v;
+    });
     const alive = () => hb && Date.now() - hb.t < HB_FRESH_MS;
     const autoSites = () => GM_getValue('tos.auto', {});
     const isAuto = () => !!autoSites()[location.host];
@@ -120,6 +156,9 @@
       alert(`Авто-прогон на ${location.host}: ${a[location.host] ? 'включён' : 'выключен'}. Обнови страницу.`);
     });
     GM_registerMenuCommand('ТамперОС: открыть машину', () => GM_openInTab(machineUrl, {active: true}));
+    GM_registerMenuCommand('ТамперОС: диагностика', () => showPanel('diag'));
+    GM_registerMenuCommand('ТамперОС: анализ страницы', () => showPanel('page'));
+    GM_registerMenuCommand('ТамперОС: запись изменений страницы', () => { showPanel('diag'); startRec(); });
 
     // ---------- канал ----------
     async function ensureMachine(say) {
@@ -128,6 +167,7 @@
       if (Date.now() - last > OPEN_COOLDOWN_MS) {
         GM_setValue('tos.opening', Date.now());
         say('открываю машину в фоновой вкладке…');
+        L(`пульса нет — открываю ${machineUrl}`);
         GM_openInTab(machineUrl, {active: false, insert: true, setParent: true});
       } else say('жду машину…');
       for (let i = 0; i < 90; i++) {           // до 90 с: первая загрузка Pyodide и перезагрузка от coi-serviceworker
@@ -137,19 +177,22 @@
       return false;
     }
 
-    function request(kind, doc, say) {
+    function request(kind, doc, say, extra) {
       return new Promise(async (resolve) => {
-        if (!(await ensureMachine(say))) return resolve({ok: false, error: 'машина не отозвалась (нет пульса). Открой её через меню Tampermonkey.'});
+        if (!(await ensureMachine(say))) { L('машина не отозвалась за 90 с'); return resolve({ok: false, error: 'машина не отозвалась (нет пульса). Открой её через меню Tampermonkey.'}); }
         const id = rid(), key = 'tos.res.' + id;
+        const t0 = Date.now();
         let acked = false, ackHost = null, done = false, tries = 0;
         const finish = (r) => {
           if (done) return; done = true;
           GM_removeValueChangeListener(lid); clearTimeout(tAll); clearInterval(watch);
           GM_deleteValue(key);
+          L(`запрос ${id}: ${r.ok ? 'ответ получен' : 'ошибка: ' + r.error} за ${Date.now() - t0} мс`);
           resolve(r);
         };
         const lid = GM_addValueChangeListener(key, (n, o, v) => {
           if (!v) return;
+          L(`пришёл ${key}: phase=${v.phase}${v.host ? ' host=' + v.host : ''}${v.n ? ' кусков=' + v.n : ''}`);
           if (v.phase === 'ack') { acked = true; ackHost = v.host; say('машина считает…'); return; }
           if (v.phase !== 'done') return;
           if (v.n) {                            // большой ответ кусками
@@ -166,13 +209,18 @@
         });
         const send = () => {
           tries++;
-          GM_setValue('tos.req', {id, try: tries, kind, doc, from: location.host, t: Date.now()});
-          setTimeout(() => { if (!acked && !done) { if (tries < 3) send(); else finish({ok: false, error: 'машина не подтвердила запрос'}); } }, ACK_MS);
+          GM_setValue('tos.req', {id, try: tries, kind, doc, from: location.host, t: Date.now(), ...(extra || {})});
+          L(`отправлен tos.req ${id}: ${kind}, ${String(doc).length} симв., попытка ${tries}, пульс ${hb ? `host=${hb.host} state=${hb.state} возраст=${Date.now() - hb.t} мс` : 'нет'}`);
+          setTimeout(() => {
+            if (acked || done) return;
+            L(`нет ack на ${id} за ${ACK_MS} мс (попытка ${tries})`);
+            if (tries < 3) send(); else finish({ok: false, error: 'машина не подтвердила запрос'});
+          }, ACK_MS);
         };
         // Вкладка-машина сменилась после подтверждения (перезагрузка coi-serviceworker, закрыли вкладку):
         // запрос пропал вместе с ней, шлём заново новой машине.
         const watch = setInterval(() => {
-          if (acked && !done && hb && hb.host !== ackHost && alive()) { acked = false; tries = 0; say('машина перезапустилась, повторяю…'); send(); }
+          if (acked && !done && hb && hb.host !== ackHost && alive()) { L(`машина сменилась (${ackHost} → ${hb.host}), повтор ${id}`); acked = false; tries = 0; say('машина перезапустилась, повторяю…'); send(); }
         }, 1000);
         const tAll = setTimeout(() => finish({ok: false, error: 'нет ответа за ' + RES_MS / 1000 + ' с'}), RES_MS);
         send();
@@ -199,9 +247,9 @@
     }
 
     function depth(n) { let d = 0; while (n) { d++; n = n.parentNode; } return d; }
-    function lca(a, b) {
-      const r = document.createRange(); r.setStartBefore(a); r.setEndAfter(b);
-      let c = r.commonAncestorContainer; return c.nodeType === 1 ? c : c.parentElement;
+    function lca(a, b) {                       // ближайший общий предок; если один содержит другого — он сам
+      for (let n = a; n; n = n.parentElement) if (n.contains(b)) return n;
+      return document.body;
     }
     function textBetween(a, b) { const r = document.createRange(); r.setStartAfter(a); r.setEndBefore(b); return r.toString(); }
 
@@ -295,7 +343,8 @@
         .st{opacity:.7}
         details summary{cursor:pointer;opacity:.8}
       </style><div class="w"><b>ТамперОС</b> <button class="go">▶ прогнать ТВП</button><span class="st"></span>
-        <pre class="sum"></pre><details hidden><summary>слоты</summary><pre class="det"></pre></details></div>`;
+        <pre class="sum"></pre><details hidden><summary>слоты</summary><pre class="det"></pre></details>
+        <details class="sentd" hidden><summary>что мост отправил на машину</summary><pre class="sent"></pre></details></div>`;
       after.insertAdjacentElement('afterend', box);
       return box;
     }
@@ -305,6 +354,7 @@
       const say = (s) => { q(box, '.st').textContent = s; };
       q(box, '.go').disabled = true;
       say('отправляю…');
+      q(box, '.sent').textContent = doc; q(box, '.sentd').hidden = false;
       const r = await request('tvp', doc, say);
       q(box, '.go').disabled = false;
       if (!r.ok) { say(''); q(box, '.sum').textContent = '💥 ' + r.error; return; }
@@ -316,6 +366,253 @@
       q(box, '.det').textContent = rows.map(([t, n, slot, shown, ok, why]) =>
         `${ok ? '✓' : '✗'} [${t}] ${n}: ${slot}  →  ${shown}${why && why !== shown ? '  (' + why + ')' : ''}`).join('\n') +
         (r.result.journal ? `\njournal = ${r.result.journal}` : '');
+    }
+
+    // ---------- диагностика и анализ страницы ----------
+    function diagText() {
+      const now = Date.now();
+      const keys = typeof GM_listValues === 'function' ? GM_listValues() : null;
+      return [
+        `ТамперОС диагностика · ${new Date().toISOString()} · ${location.href}`,
+        `скрипт: ${typeof GM_info !== 'undefined' ? GM_info.script.version + ' · ' + GM_info.scriptHandler + ' ' + GM_info.version : '?'}`,
+        `адрес машины: ${machineUrl}`,
+        `пульс: ${hb ? `host=${hb.host} state=${hb.state} возраст=${now - hb.t} мс (${alive() ? 'живой' : 'старый'})` : 'нет'}`,
+        `авто-прогон здесь: ${isAuto() ? 'вкл' : 'выкл'}`,
+        keys ? `ключи хранилища: ${keys.join(', ')}` : '',
+        '', '— журнал этой вкладки —', ...LOG,
+      ].filter((x) => x !== '').join('\n');
+    }
+    // Путь в DOM, как в диагностике hx: элемент и его предки снизу вверх, с id/class/role/aria-label/data-*.
+    const cut = (x, n) => (x.length > n ? x.slice(0, n) + ' …[' + x.length + ']' : x);
+    function attrs(e, re) {
+      return Array.from(e.attributes).filter((a) => re.test(a.name)).map((a) => `[${a.name}="${cut(a.value, 100)}"]`).join('');
+    }
+    function hxPath(el) {
+      const out = [];
+      for (let e = el; e && e.nodeType === 1 && e !== document.body && out.length < 9; e = e.parentElement)
+        out.push(e.tagName.toLowerCase() + attrs(e, /^(id|class|role|type|aria-label|data-)/));
+      return out.join('\n    < ');
+    }
+    const label = (b) => ((b.getAttribute('aria-label') || '') + ' ' + (b.title || '') + ' ' + (b.textContent || '')).replace(/\s+/g, ' ').trim();
+    // Текст, который сайт сам кладёт в буфер своей кнопкой Copy (находка Владимира в hx): это ответ ровно так, как его
+    // написала модель. Перехватываем clipboard.writeText/write на время клика, буфер пользователя не трогается.
+    function viaCopy(btn) {
+      const page = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window, clip = page.navigator && page.navigator.clipboard;
+      if (!btn || !clip) return Promise.resolve(null);
+      return new Promise((resolve) => {
+        const end = (t) => { clearTimeout(timer); delete clip.writeText; delete clip.write; resolve(typeof t === 'string' && t.trim() ? t : null); };
+        const timer = setTimeout(() => end(null), 1500);
+        const put = (name, f) => Object.defineProperty(clip, name, {configurable: true, value: f});
+        try {
+          put('writeText', (t) => { end(String(t)); return Promise.resolve(); });
+          put('write', async (items) => { end(await (await items[0].getType('text/plain')).text()); });
+          btn.click();
+        } catch (_) { end(null); }
+      });
+    }
+    // Кнопка Copy для документа: сначала у самого блока кода, потом ближайшая у сообщения.
+    // Кнопка не должна принадлежать другому блоку кода: общий предок её и документа не содержит чужих <pre>.
+    function copyBtnFor(root) {
+      const isCopy = (b) => !isOurs(b) && /\bcopy\b|копир/i.test(label(b));
+      const own = (b) => {
+        const pr = b.closest('pre'); if (pr && pr !== root) return false;
+        const top = lca(b, root);
+        return Array.from(top.querySelectorAll('pre')).every((p) => p === root || root.contains(p) && root.tagName !== 'PRE');
+      };
+      for (let e = root, i = 0; e && e !== document.body && i < 6; e = e.parentElement, i++) {
+        const b = Array.from(e.querySelectorAll('button,[role=button]')).filter((x) => isCopy(x) && own(x));
+        if (b.length) return b[0];
+      }
+      return null;
+    }
+    function domPath(el) {
+      const parts = [];
+      for (let n = el; n && n.nodeType === 1 && n !== document.body && parts.length < 12; n = n.parentElement) {
+        let p = n.tagName.toLowerCase();
+        if (n.id) p += '#' + n.id;
+        const cls = typeof n.className === 'string' ? n.className.trim().split(/\s+/).filter(Boolean).slice(0, 2) : [];
+        if (cls.length) p += '.' + cls.join('.');
+        const sib = n.parentElement ? [...n.parentElement.children].filter((c) => c.tagName === n.tagName) : [];
+        if (sib.length > 1) p += `:nth-of-type(${sib.indexOf(n) + 1})`;
+        parts.unshift(p);
+      }
+      return parts.join(' > ') || el.tagName.toLowerCase();
+    }
+    const vis = (el) => (typeof el.innerText === 'string' ? el.innerText : el.textContent);  // innerText = как видит глаз
+    async function pageText() {
+      const out = [`ТамперОС анализ страницы · ${new Date().toISOString()} · ${location.origin + location.pathname}`];
+      const all = (sel) => Array.from(document.querySelectorAll(sel)).filter((e) => !isOurs(e));
+      out.push(`на странице: <pre> ${all('pre').length}, <table> ${all('table').length}, <code> ${all('code').length}`);
+      const ms = markers(), cs = clusters();
+      out.push(`маркеров ТВП: ${ms.length} (таблиц со слотами ${ms.filter((m) => !m.raw).length}, блоков кода ${ms.filter((m) => m.raw).length}); документов: ${cs.length}`);
+      for (let i = 0; i < cs.length; i++) {
+        const c = cs[i], root = rootOf(c, cs), sent = serialize(root);
+        out.push('', `=== документ ${i + 1}: ${c.length} маркер(ов)`, `корень: ${hxPath(root)}`);
+        c.forEach((m) => out.push(`маркер: ${hxPath(m)}`));
+        out.push(`--- что мост отправит (${sent.length} симв.) ---`, sent);
+        const seen = root.tagName === 'PRE' ? vis(codeOf(root)) : vis(root);
+        out.push(`--- innerText (${seen.length} симв.) — так видит глаз ---`, seen);
+        const btn = copyBtnFor(root), raw = await viaCopy(btn);
+        out.push(`--- кнопка Copy сайта${btn ? ' «' + cut(label(btn), 40) + '»' : ''}: ${raw ? raw.length + ' симв.' : 'не дала текста'} ---`);
+        if (raw) {
+          out.push(raw);
+          const norm = (x) => x.replace(/\r/g, '').trim();
+          out.push(`--- отправка == Copy: ${norm(sent) === norm(raw) ? 'да' : 'нет'}; если нет, а Copy совпадает с экраном — портит извлечение, если и Copy такой же кривой — модель ---`);
+        }
+      }
+      out.push('', 'кнопки управления (продолжить/стоп/ещё/copy):');
+      all('button,[role=button]').filter((b) => /продолж|continue|stop|стоп|regenerat|перегенер|ещё|more|retry|copy|копир/i.test(label(b)))
+        .slice(-12).forEach((b) => out.push(`«${cut(label(b), 50)}»: ${hxPath(b)}`));
+      out.push('', 'запросы страницы (пути, без query): ' + Array.from(new Set((typeof performance.getEntriesByType === 'function' ? performance.getEntriesByType('resource') : [])
+        .filter((r) => /fetch|xmlhttp|eventsource|other/.test(r.initiatorType))
+        .map((r) => { try { const u = new URL(r.name); return u.host + u.pathname.replace(/[\w-]{20,}/g, '…'); } catch (_) { return '?'; } }))).slice(-15).join(', '));
+      // область чата: самая большая прокручиваемая, деревом с короткими текстами (как в hx)
+      const chat = all('*').filter((e) => e.scrollHeight > e.clientHeight + 4 && /auto|scroll/.test(getComputedStyle(e).overflowY))
+        .sort((a, b) => b.clientWidth * b.clientHeight - a.clientWidth * a.clientHeight)[0] || document.querySelector('main') || document.body;
+      out.push('', 'область чата: ' + hxPath(chat));
+      let left = 260;
+      const tree = (e, d) => {
+        if (left-- <= 0 || /^(script|style|svg)$/i.test(e.tagName) || isOurs(e)) return;
+        const own = Array.from(e.childNodes).filter((n) => n.nodeType === 3).map((n) => n.data.trim()).join(' ').trim();
+        out.push('  '.repeat(d) + e.tagName.toLowerCase() + attrs(e, /^(id|class|role|aria-label|title|data-)/) + (own ? ` «${cut(own, 40)}»` : ''));
+        for (const ch of e.children) tree(ch, d + 1);
+      };
+      tree(chat, 0);
+      return out.join('\n');
+    }
+    const copyOut = (t) => { try { if (typeof GM_setClipboard === 'function') GM_setClipboard(t, 'text'); else navigator.clipboard.writeText(t); } catch (_) {} };
+    let panel = null;
+    function showPanel(kind) {
+      if (!panel) {
+        panel = document.createElement('div');
+        panel.className = 'tos-box';
+        panel.style.cssText = 'all:initial;position:fixed;right:10px;bottom:10px;z-index:2147483647;';
+        const sh = panel.attachShadow({mode: 'open'});
+        sh.innerHTML = `<style>
+          .w{font:12px/1.4 ui-monospace,Menlo,Consolas,monospace;width:min(60em,90vw);background:#fff;color:#111;border:2px solid #6a6;border-radius:8px;padding:8px;box-shadow:0 4px 20px #0006}
+          @media (prefers-color-scheme: dark){.w{background:#111;color:#cfc}}
+          pre{white-space:pre-wrap;max-height:60vh;overflow:auto;margin:6px 0;border:1px solid #8884;padding:4px}
+          button{font:inherit;cursor:pointer;margin-right:6px}
+        </style><div class="w"><b>ТамперОС</b>
+          <button class="d">диагностика</button><button class="p">анализ страницы</button><button class="r">● запись изменений</button><button class="h">снять подсветку</button>
+          <button class="c">скопировать</button><button class="s">сохранить в /home машины</button><button class="x">закрыть</button>
+          <span class="st"></span><pre class="t"></pre></div>`;
+        document.body.appendChild(panel);
+        const $ = (c) => sh.querySelector(c);
+        $('.d').onclick = () => fill('diag'); $('.p').onclick = () => fill('page');
+        $('.r').onclick = () => { if (rec) stopRec('остановлено кнопкой'); else startRec(); };
+        $('.h').onclick = unmark;
+        $('.x').onclick = () => { panel.remove(); panel = null; logSubs.delete(live); };
+        $('.c').onclick = () => { copyOut($('.t').textContent); $('.st').textContent = 'скопировано'; };
+        $('.s').onclick = async () => {
+          const name = `tamperos-diag/${location.host}-${new Date().toISOString().replace(/[:.]/g, '-')}-${panel.kind}.txt`;
+          $('.st').textContent = 'сохраняю…';
+          const r = await request('save', $('.t').textContent, (x) => { $('.st').textContent = x; }, {path: name});
+          $('.st').textContent = r.ok ? `сохранено: /home/${name}` : '💥 ' + r.error;
+        };
+      }
+      fill(kind);
+    }
+    // ---------- запись изменений DOM: куда ставить хук ----------
+    // Пока идёт запись, сгенерируй ответ (или нажми «Продолжить»). Запись сама встанет через
+    // QUIET_MS тишины после последнего изменения или через MAX_MS. Это диагностика: хук выбираешь ты.
+    const QUIET_MS = 6000, MAX_MS = 180000;
+    let rec = null, marks = [];
+    function mark(el, color, label) {
+      const r = el.getBoundingClientRect();
+      const m = document.createElement('div');
+      m.className = 'tos-box';
+      m.style.cssText = `all:initial;position:absolute;z-index:2147483646;pointer-events:none;border:2px dashed ${color};` +
+        `left:${r.left + scrollX - 2}px;top:${r.top + scrollY - 2}px;width:${r.width}px;height:${r.height}px;`;
+      const t = document.createElement('div');
+      t.textContent = label;
+      t.style.cssText = `all:initial;position:absolute;left:0;top:-16px;font:11px monospace;background:${color};color:#fff;padding:0 4px;`;
+      m.appendChild(t); document.body.appendChild(m); marks.push(m);
+    }
+    function unmark() { marks.forEach((m) => m.remove()); marks = []; }
+    function controls() {
+      const re = /продолж|continue|stop|стоп|останов|regenerat|перегенер|ещё|more|retry|повтор/i;
+      return [...document.querySelectorAll('button,[role=button],a')].filter((b) => !isOurs(b) &&
+        re.test((b.textContent || '') + ' ' + (b.getAttribute('aria-label') || '') + ' ' + (b.title || '')));
+    }
+    function startRec() {
+      unmark();
+      const stats = new Map(); // элемент → {adds, edits, first, last, chars}
+      const t0 = Date.now(); let last = t0;
+      const bump = (el, kind, chars) => {
+        if (!el || isOurs(el)) return;
+        let st = stats.get(el);
+        if (!st) { st = {adds: 0, edits: 0, first: Date.now() - t0, last: 0, chars: 0}; stats.set(el, st); }
+        st[kind]++; st.last = Date.now() - t0; st.chars += chars; last = Date.now();
+      };
+      const ctl0 = controls().map((b) => b.textContent.trim());
+      const mo = new MutationObserver((muts) => {
+        for (const m of muts) {
+          if (m.type === 'characterData') bump(m.target.parentElement, 'edits', (m.target.textContent || '').length - (m.oldValue || '').length);
+          else for (const n of m.addedNodes) bump(m.target.nodeType === 1 ? m.target : m.target.parentElement, 'adds', (n.textContent || '').length);
+        }
+      });
+      mo.observe(document.body, {childList: true, subtree: true, characterData: true, characterDataOldValue: true});
+      const tick = setInterval(() => {
+        const st = panel && panel.shadowRoot.querySelector('.st');
+        if (st) st.textContent = `запись: ${Math.round((Date.now() - t0) / 1000)} с, узлов с изменениями ${stats.size}`;
+        if (stats.size && Date.now() - last > QUIET_MS) stopRec(`тишина ${QUIET_MS / 1000} с`);
+        else if (Date.now() - t0 > MAX_MS) stopRec('лимит ' + MAX_MS / 1000 + ' с');
+      }, 500);
+      rec = {mo, tick, stats, t0, ctl0};
+      L('запись изменений DOM начата');
+      if (panel) { panel.kind = 'rec'; panel.shadowRoot.querySelector('.t').textContent = 'Запись идёт. Сгенерируй ответ в чате (или нажми «Продолжить»), запись сама встанет после тишины.'; }
+    }
+    function stopRec(why) {
+      if (!rec) return;
+      const {mo, tick, stats, t0, ctl0} = rec; rec = null;
+      mo.disconnect(); clearInterval(tick);
+      L('запись изменений DOM остановлена: ' + why);
+      const live = [...stats].filter(([el]) => el.isConnected);
+      const top = live.sort((a, b) => (b[1].adds + b[1].edits) - (a[1].adds + a[1].edits)).slice(0, 10);
+      const out = [`ТамперОС запись изменений · ${location.href} · ${Math.round((Date.now() - t0) / 1000)} с, остановка: ${why}`];
+      out.push(`узлов с изменениями: ${stats.size} (из них ещё на странице ${live.length})`);
+      // Узлы с одним разовым изменением (вставили контейнер сообщения и всё) в «поток» не берём,
+      // иначе общий предок уезжает до всей ленты чата.
+      const hot = top.filter(([, st]) => st.adds + st.edits >= 2);
+      if (top.length) {
+        const common = (hot.length ? hot : top).map(([el]) => el).reduce((a, b) => lca(a, b));
+        out.push(`общий предок всех горячих узлов (кандидат на хук «весь поток»): ${domPath(common)}`, `  ${hxPath(common)}`);
+        mark(common, '#d33', 'поток');
+        // Ответ, разбитый на несколько блоков: горячие узлы с разными детьми общего предка.
+        const parts = new Map();
+        for (const [el] of (hot.length ? hot : top)) {
+          if (el === common || !common.contains(el)) continue;
+          let n = el; while (n.parentElement !== common) n = n.parentElement;
+          parts.set(n, (parts.get(n) || 0) + 1);
+        }
+        out.push(`блоков под общим предком, куда шли изменения: ${parts.size}`);
+        [...parts.keys()].forEach((p, i) => { out.push(`  блок ${i + 1}: ${domPath(p)}`); mark(p, '#36c', 'блок ' + (i + 1)); });
+        out.push('', 'самые горячие узлы (добавления / правки текста / прирост символов / первое и последнее изменение, мс от старта):');
+        top.forEach(([el, st], i) => out.push(`  ${i + 1}. +${st.adds} ~${st.edits} Δ${st.chars} [${st.first}…${st.last}] ${domPath(el)}`));
+      } else out.push('изменений не было');
+      const ctl = controls();
+      out.push('', `кнопки управления (продолжить/стоп/ещё): ${ctl.length}`);
+      ctl.forEach((b) => { out.push(`  «${b.textContent.trim().slice(0, 40) || b.getAttribute('aria-label')}» ${domPath(b)}`); mark(b, '#c80', 'кнопка'); });
+      out.push(`  до записи были: ${ctl0.map((x) => '«' + x.slice(0, 30) + '»').join(', ') || 'нет'}`);
+      const text = out.join('\n');
+      copyOut(text);
+      L(`запись: ${stats.size} узлов, ${ctl.length} кнопок`);
+      if (!panel) showPanel('diag');
+      panel.kind = 'rec';
+      panel.shadowRoot.querySelector('.t').textContent = text;
+      panel.shadowRoot.querySelector('.st').textContent = 'готово, скопировано: красное — поток, синее — блоки, оранжевое — кнопки';
+    }
+
+    const live = (line) => { if (panel && panel.kind === 'diag') panel.shadowRoot.querySelector('.t').textContent += '\n' + line; };
+    function fill(kind) {
+      panel.kind = kind;
+      panel.shadowRoot.querySelector('.st').textContent = '';
+      const t = panel.shadowRoot.querySelector('.t');
+      if (kind === 'diag') { t.textContent = diagText(); logSubs.add(live); return; }
+      logSubs.delete(live);
+      t.textContent = 'анализирую…';
+      return pageText().then((x) => { t.textContent = x; copyOut(x); panel.shadowRoot.querySelector('.st').textContent = 'скопировано в буфер'; });
     }
 
     // ---------- наблюдение за страницей ----------
@@ -351,6 +648,6 @@
 
     function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
     // для тестов
-    if (window.__TAMPEROS_TEST__) window.__tamperos = {serialize, clusters, rootOf, markers};
+    if (window.__TAMPEROS_TEST__) window.__tamperos = {serialize, clusters, rootOf, markers, diagText, pageText, showPanel, startRec, stopRec};
   }
 })();

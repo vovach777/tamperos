@@ -91,20 +91,34 @@
 
   // Запросы от хост-скрипта Tampermonkey.
   window.addEventListener('message', async (e) => {
-    if (e.source !== window || typeof e.data !== 'string' || !e.data.startsWith('{"tos"')) return;
+    if (e.origin !== location.origin || typeof e.data !== 'string' || !e.data.startsWith('{"tos"')) return;
     let m; try { m = JSON.parse(e.data); } catch (_) { return; }
+    if (m.tos === 'log') { log('скрипт: ' + m.text); return; }
     if (m.tos === 'hello') { tellHost({tos: 'state', state, info}); $('host').textContent = 'скрипт Tampermonkey на связи'; return; }
     if (m.tos !== 'req') return;
     log(`запрос ${m.id} с ${m.from || '?'}: ${m.kind}, ${String(m.doc || '').length} символов`);
     try {
-      if (m.kind !== 'tvp') throw new Error('неизвестный вид запроса ' + m.kind);
-      const result = await runTvp(m.doc);
+      let result;
+      if (m.kind === 'tvp') result = await runTvp(m.doc);
+      else if (m.kind === 'save') result = await saveText(m.path, m.doc);
+      else throw new Error('неизвестный вид запроса ' + m.kind);
       log(`ответ ${m.id}: ${result.summary.split('\n').slice(-1)[0]}`);
       tellHost({tos: 'res', id: m.id, ok: true, result});
     } catch (err) {
       tellHost({tos: 'res', id: m.id, ok: false, error: String(err && err.message || err)});
     }
   });
+
+  // Файл от моста (диагностика, анализ страницы) в /home.
+  async function saveText(p, text) {
+    const clean = String(p || 'tamperos-diag/note.txt').replace(/^\/+/, '');
+    if (clean.split('/').includes('..')) throw new Error('плохой путь ' + p);
+    const data = new TextEncoder().encode(String(text)).buffer;
+    const r = await call({k: 'put', files: [{path: clean, data}]}, [data]);
+    if (r.k !== 'done') throw new Error(r.error || 'не записалось');
+    refreshFiles();
+    return {summary: 'сохранено: /home/' + clean, results: [], journal: ''};
+  }
 
   // ---- файлы /home ----
   async function refreshFiles() {

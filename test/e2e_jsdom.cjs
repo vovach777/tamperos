@@ -7,7 +7,7 @@ const { JSDOM } = require('jsdom');
 const { Worker: NodeWorker } = require('worker_threads');
 const fs = require('fs'), path = require('path');
 const here = __dirname, root = path.join(here, '..'), machineDir = root, docsDir = path.join(here, 'docs');
-const USER = fs.readFileSync(path.join(root, 'tamperos.user.js'), 'utf8');
+const USER = fs.readFileSync(process.env.TAMPEROS_USER || path.join(root, 'tamperos.user.js'), 'utf8');
 
 // ---- поддельное хранилище Tampermonkey, общее для «вкладок» ----
 const store = new Map(); const listeners = new Map(); let lid = 0;
@@ -22,7 +22,20 @@ function gmFor(tabName, win) {
     GM_removeValueChangeListener: (id) => listeners.delete(id),
     GM_openInTab: (u) => console.log(`[${tabName}] GM_openInTab ${u}`),
     GM_registerMenuCommand: () => {},
+    GM_setClipboard: () => {},
+    GM_listValues: () => [...store.keys()],
   };
+}
+// Tampermonkey с @grant запускает скрипт в песочнице: его `window` — обёртка, а не окно страницы.
+// Поэтому e.source у сообщения от страницы !== window скрипта. Эмулируем это Proxy-окном.
+function runUserscript(w, src) {
+  const gm = Object.keys(gmFor('x')).filter((k) => k.startsWith('GM_'));
+  const sandboxWin = new Proxy(w, {
+    get: (t, k) => { const v = t[k]; return typeof v === 'function' && !/^[A-Z]/.test(String(k)) ? v.bind(t) : v; },
+    set: (t, k, v) => { t[k] = v; return true; },
+  });
+  const f = new w.Function('window', ...gm, src);
+  f(sandboxWin, ...gm.map((k) => w[k]));
 }
 function tab(name, url, html) {
   const dom = new JSDOM(html, { url, runScripts: 'outside-only', pretendToBeVisual: true });
@@ -48,7 +61,7 @@ function tab(name, url, html) {
     terminate() { this.w.terminate(); }
   };
   M.eval(fs.readFileSync(path.join(machineDir, 'machine.js'), 'utf8'));
-  M.eval(USER);                                      // хост
+  runUserscript(M, USER);                            // хост (в песочнице, как в Tampermonkey)
   // ---- вкладка-чат ----
   const docP6 = fs.readFileSync(path.join(docsDir, 'p6_init_var.md'), 'utf8');
   const chat = `<!doctype html><body><main class="thread">
@@ -83,7 +96,7 @@ function tab(name, url, html) {
         <tr><td>3</td><td><code>!journal["a.v"] = 1</code></td></tr>
         <tr><td>4</td><td><code>!?journal["a.v"] == 1</code></td></tr></tbody></table>
     </div></div>
-    <div class="msg bot"><div class="md"><p>А это блоком кода:</p><pre><code class="language-tvp">${docP6.replace(/&/g, '&amp;').replace(/</g, '&lt;')}</code></pre></div></div>
+    <div class="msg bot"><div class="md"><p>А это блоком кода:</p><div class="cb"><div class="cbh">tvp <button class="cp">Copy</button></div><pre><code class="language-tvp">${docP6.replace(/&/g, '&amp;').replace(/</g, '&lt;')}</code></pre></div></div></div>
   </main></body>`;
   store.set('tos.auto', { 'chat.example': true });
   // ждём пульс машины
@@ -91,7 +104,10 @@ function tab(name, url, html) {
   console.log('пульс машины:', JSON.stringify(store.get('tos.hb')), '| страница:', M.document.getElementById('state').textContent, '|', M.document.getElementById('host').textContent);
   const C = tab('chat', 'https://chat.example/c/1', chat);
   C.__TAMPEROS_TEST__ = true;
-  C.eval(USER);                                      // мост
+  // кнопка Copy сайта у блока кода кладёт текст кода в буфер, как на настоящих чатах
+  Object.defineProperty(C.navigator, 'clipboard', { configurable: true, value: { writeText: async () => {} } });
+  C.document.querySelector('.cp').addEventListener('click', () => C.navigator.clipboard.writeText(C.document.querySelector('.cb code').textContent));
+  runUserscript(C, USER);                            // мост (в песочнице)
   const t = C.__tamperos;
   const cs = t.clusters();
   console.log('кластеров:', cs.length, cs.map((c) => c.length));
@@ -107,6 +123,36 @@ function tab(name, url, html) {
       ok = /total: 14\/14/.test(sums[0]) && /total: 1\/1/.test(sums[1]);
       const det = C.document.querySelector('.tos-box').shadowRoot.querySelector('.det').textContent;
       console.log(det.split('\n').slice(0, 3).join('\n') + '\n…');
+      // --- диагностика, анализ страницы, сохранение в /home, запись изменений ---
+      const diag = t.diagText();
+      const c1 = /ответ получен/.test(diag) && /пришёл tos\.res\..*phase=done/.test(diag);
+      console.log((c1 ? 'OK   ' : 'FAIL ') + 'диагностика видит ack и done'); ok = ok && c1;
+      const page = await t.pageText();
+      const c2 = /документ 2:/.test(page) && /отправка == Copy: да/.test(page) && /область чата:/.test(page);
+      console.log((c2 ? 'OK   ' : 'FAIL ') + 'анализ страницы: 2 документа, отправка совпала с кнопкой Copy сайта, дерево чата'); ok = ok && c2;
+      t.showPanel('page');
+      const panel = [...C.document.querySelectorAll('.tos-box')].find((b) => b.shadowRoot.querySelector('.s'));
+      panel.shadowRoot.querySelector('.s').click();
+      for (let k = 0; k < 40 && !/сохранено/.test(panel.shadowRoot.querySelector('.st').textContent); k++) await new Promise((r) => setTimeout(r, 250));
+      const savedMsg = panel.shadowRoot.querySelector('.st').textContent;
+      await new Promise((r) => setTimeout(r, 1500));
+      const files = M.document.getElementById('files').textContent;
+      const c3 = /сохранено: \/home\/tamperos-diag\//.test(savedMsg) && /tamperos-diag\//.test(files);
+      console.log((c3 ? 'OK   ' : 'FAIL ') + 'сохранение в /home машины: ' + savedMsg); ok = ok && c3;
+      // ответ «дописывается кусками»: два блока под одним сообщением + кнопка «Продолжить»
+      t.startRec();
+      const msg = C.document.createElement('div'); msg.className = 'msg bot';
+      C.document.querySelector('main').appendChild(msg);
+      const b1 = C.document.createElement('div'); b1.className = 'part'; msg.appendChild(b1);
+      for (let k = 0; k < 5; k++) { b1.appendChild(C.document.createTextNode('кусок ' + k + ' ')); await new Promise((r) => setTimeout(r, 100)); }
+      const btn = C.document.createElement('button'); btn.textContent = 'Продолжить'; msg.appendChild(btn);
+      const b2 = C.document.createElement('div'); b2.className = 'part'; msg.appendChild(b2);
+      for (let k = 0; k < 5; k++) { b2.appendChild(C.document.createTextNode('ещё ' + k + ' ')); await new Promise((r) => setTimeout(r, 100)); }
+      for (let k = 0; k < 40 && !/остановка/.test(panel.shadowRoot.querySelector('.t').textContent); k++) await new Promise((r) => setTimeout(r, 500));
+      const rep = panel.shadowRoot.querySelector('.t').textContent;
+      console.log(rep.split('\n').slice(0, 12).join('\n'));
+      const c4 = /div\.msg\.bot/.test(rep) && /блоков под общим предком, куда шли изменения: 2/.test(rep) && /«Продолжить»/.test(rep);
+      console.log((c4 ? 'OK   ' : 'FAIL ') + 'запись изменений: поток, 2 блока, кнопка «Продолжить»'); ok = ok && c4;
       console.log(ok ? 'E2E OK' : 'E2E FAIL');
       process.exit(ok ? 0 : 1);
     }
