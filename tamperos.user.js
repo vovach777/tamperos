@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ТамперОС
 // @namespace    tamperos
-// @version      0.1.2
+// @version      0.1.3
 // @description  Харнесс в браузере: находит ТВП-таблицы в ответах любого чата и гоняет их на машине ТамперОС (Pyodide в отдельной вкладке).
 // @match        *://*/*
 // @noframes
@@ -499,25 +499,40 @@
       while ((m = re.exec(md))) out.push(m[1].replace(/\n$/, ''));
       return out;
     }
-    // {doc, source, cap, score} — лучший кандидат из потоков, или null
+    // Какой поток принадлежит ответу (решение Владимира: если поток пойман, документ ВСЕГДА из потока).
+    // 1) По времени: ответ на экране появился или последний раз менялся, пока шёл поток, или в течение
+    //    LINK_MS после его конца. Ответы, загруженные из истории (до любого потока), так не совпадут — им DOM.
+    // 2) Если по времени подходит несколько потоков (кнопка «Продолжить» = второй поток к тому же ответу),
+    //    их тексты склеиваются по порядку.
+    // 3) Внутри потока для <pre> берётся тот блок кода ```…``` со слотами, чьи слова лучше всего совпадают с экраном;
+    //    для отрендеренных таблиц — весь текст потока (это исходный markdown).
+    // Процент совпадения только для диагностики: низкий значит, что сайт теряет текст при показе.
+    const LINK_MS = 8000;
     function fromStream(root, seen) {
-      let best = null;
-      for (let i = CAPS.length - 1; i >= 0; i--) {
-        const c = CAPS[i]; if (!c.text) continue;
-        const cands = root.tagName === 'PRE' ? fences(c.text).filter((f) => RAW_SLOT.test(f)) : [c.text];
-        for (const f of cands) {
-          const sc = alike(f, seen);
-          if (!best || sc > best.score) best = {doc: f, cap: c, score: sc};
-        }
+      const st = state.get(root) || {};
+      const times = [st.firstSeen, st.changedAt].filter((x) => x);
+      const inWin = (c) => { const end = c.done ? c.t0 + c.ms : Date.now(); return times.some((t) => t >= c.t0 && t <= end + LINK_MS); };
+      const textOf = (c) => (c.done ? c.text : assemble(c).text);   // поток ещё идёт — собираем то, что есть
+      const caps = CAPS.filter((c) => inWin(c) && textOf(c)).sort((a, b) => a.t0 - b.t0);
+      if (!caps.length) return null;
+      const text = caps.map(textOf).join('');
+      let doc = text;
+      if (root.tagName === 'PRE') {
+        const cands = fences(text).filter((f) => RAW_SLOT.test(f));
+        if (!cands.length) return null;
+        doc = cands.map((f) => [f, alike(f, seen)]).sort((x, y) => y[1] - x[1])[0][0];
       }
-      if (!best || best.score < 0.6) return null;
-      best.source = `перехват #${best.cap.id} ${shortUrl(best.cap.url)}${best.cap.done ? '' : ' (поток ещё идёт)'}, совпадение со словами на экране ${Math.round(best.score * 100)}%`;
-      return best;
+      const screenInStream = alike(doc, seen);
+      const lenRatio = doc.length ? seen.trim().length / doc.trim().length : 1;   // сколько текста потока дошло до экрана
+      const warn = lenRatio < 0.95 ? ` ⚠ на экране только ${Math.round(lenRatio * 100)}% текста потока: сайт теряет текст при показе` : '';
+      return {doc, caps, score: screenInStream,
+        source: `перехват ${caps.map((c) => '#' + c.id).join('+')} ${shortUrl(caps[0].url)}${caps.some((c) => !c.done) ? ' (поток ещё идёт)' : ''}, ` +
+          `слов экрана в потоке ${Math.round(screenInStream * 100)}%, длина экрана ${Math.round(lenRatio * 100)}% от потока${warn}`};
     }
     function pick(root, seen) {
       const s = fromStream(root, seen);
       if (s) return {doc: s.doc, source: s.source};
-      return {doc: seen, source: CAPS.length ? 'DOM (в перехваченных потоках этого документа нет)' : 'DOM (потоков не перехвачено)'};
+      return {doc: seen, source: CAPS.length ? 'DOM (для этого ответа поток не пойман: он появился вне времени перехваченных потоков)' : 'DOM (потоков не перехвачено)'};
     }
 
     // ---------- коробка с результатом ----------
@@ -866,7 +881,7 @@
         const root = rootOf(c, cs);
         const text = serialize(root);
         let st = state.get(root);
-        if (!st) { st = {box: null, text: null, ran: null}; state.set(root, st); }
+        if (!st) { st = {box: null, text: null, ran: null, firstSeen: Date.now(), changedAt: 0}; state.set(root, st); }
         if (!st.box || !st.box.isConnected) {
           const anchor = root.tagName === 'PRE' ? root : c[c.length - 1];
           st.box = makeBox(anchor);
@@ -874,7 +889,7 @@
           if (st.ran) q(st.box, '.st').textContent = 'страница перерисовалась, нажми ▶ ещё раз';
         }
         if (text !== st.text) {                 // текст ещё растёт (стрим ответа) — ждём, пока успокоится
-          st.text = text;
+          st.text = text; st.changedAt = Date.now();
           clearTimeout(st.timer);
           st.timer = setTimeout(() => {
             if (isAuto() && st.ran !== st.text) { st.ran = st.text; run(st.box, pick(root, st.text)); }

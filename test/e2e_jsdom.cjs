@@ -54,7 +54,9 @@ async function lossySite(ok) {
   const md = 'Вот документ:\n\n```text\n' + r8 + '\n```\n';
   const pieces = []; for (let i = 0; i < md.length; i += 37) pieces.push(md.slice(i, i + 37));
   store.set('tos.auto', { 'chat.example': true, 'lossy.example': true });
-  const Z = tab('lossy', 'https://lossy.example/chat', '<!doctype html><body><div class="messages"></div></body>');
+  // на странице уже есть старый ответ «из истории» (p6 блоком кода) — для него потока нет, он должен идти из DOM
+  const p6 = fs.readFileSync(path.join(docsDir, 'p6_init_var.md'), 'utf8');
+  const Z = tab('lossy', 'https://lossy.example/chat', `<!doctype html><body><div class="messages"><div class="msg old"><pre><code>${p6.replace(/&/g, '&amp;').replace(/</g, '&lt;')}</code></pre></div></div></body>`);
   Z.__TAMPEROS_TEST__ = true;
   Z.TextDecoder = TextDecoder;
   Z.fetch = async (url) => {
@@ -66,6 +68,7 @@ async function lossySite(ok) {
     return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
   };
   runUserscript(Z, USER);                            // мост ставит перехват fetch
+  await new Promise((r) => setTimeout(r, 2500));     // старый ответ уже замечен мостом до потока
   // «фронт сайта»: читает поток сам и рисует его с потерями
   const res = await Z.fetch('/api/chat', { method: 'POST' });
   const rd = res.body.getReader(), dec = new TextDecoder(); let buf = '', shown = '', k = 0;
@@ -76,10 +79,21 @@ async function lossySite(ok) {
   const pre = Z.document.createElement('pre'), code = Z.document.createElement('code'); code.textContent = fence ? fence[1] : shown;
   pre.appendChild(code); msg.appendChild(pre); Z.document.querySelector('.messages').appendChild(msg);
   const t = Z.__tamperos;
-  let sum = '';
-  for (let i = 0; i < 60 && !/total/.test(sum); i++) { await new Promise((r) => setTimeout(r, 500)); const b = Z.document.querySelector('.tos-box'); sum = b ? b.shadowRoot.querySelector('.sum').textContent : ''; }
-  console.log('--- сайт с потерями ---\n' + sum);
-  const c5 = /total: 14\/14/.test(sum) && /источник: перехват #1/.test(sum);
+  let sums = [];
+  for (let i = 0; i < 60 && !(sums.length === 2 && sums.every((x) => /total/.test(x))); i++) {
+    await new Promise((r) => setTimeout(r, 500));
+    sums = [...Z.document.querySelectorAll('.tos-box')].map((b) => b.shadowRoot.querySelector('.sum').textContent);
+  }
+  console.log('--- сайт с потерями ---\n' + sums.join('\n---\n'));
+  const sum = sums.find((x) => /r8-alpha/.test(x)) || '', old = sums.find((x) => !/r8-alpha/.test(x)) || '';
+  const c7 = /total: 1\/1/.test(old) && /источник: DOM/.test(old);
+  console.log((c7 ? 'OK   ' : 'FAIL ') + 'старый ответ из истории не перепутан с потоком нового: взят DOM');
+  const oldRoot = Z.document.querySelector('.msg.old pre');
+  const again = t.pick(oldRoot, oldRoot.textContent);
+  const c8 = /^DOM \(для этого ответа поток не пойман/.test(again.source);
+  console.log((c8 ? 'OK   ' : 'FAIL ') + 'после потока старый ответ всё равно DOM: ' + again.source);
+  ok = ok && c7 && c8;
+  const c5 = /total: 14\/14/.test(sum) && /источник: перехват #1/.test(sum) && /⚠ на экране только \d+% текста потока/.test(sum);
   console.log((c5 ? 'OK   ' : 'FAIL ') + 'сайт теряет куски на экране, мост взял документ из перехваченного потока: 14/14');
   const st = t.streamText();
   console.log(st.split('\n').filter((l) => /^===|формат|разница|\[-/.test(l)).slice(0, 8).join('\n'));
