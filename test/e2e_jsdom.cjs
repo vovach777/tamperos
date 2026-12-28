@@ -168,8 +168,8 @@ async function tvpLoop(ok) {
   console.log((c2 ? 'OK   ' : 'FAIL ') + '«Начать»: стартовый промпт ТВП с целью отправлен в чат, вкладка «ТВП-петля» по умолчанию');
   const c3 = /📊 total: 2\/2/.test(seenByModel[1] || '') && /— слоты —/.test(seenByModel[1]) && /— что мост отправил —/.test(seenByModel[1]) && /источник: поток #/.test(seenByModel[1]);
   console.log((c3 ? 'OK   ' : 'FAIL ') + 'шаг: документ из потока → машина → «копировать всё» отправлен модели:\n' + (seenByModel[1] || '').split('\n').slice(0, 4).map((x) => '    ' + x).join('\n'));
-  const c4 = /DONE/.test(st) && !L.tl.on && /^В твоём ответе нет документа ТВП/.test(seenByModel[2] || '');
-  console.log((c4 ? 'OK   ' : 'FAIL ') + 'ответ без документа → напоминание формата модели; DONE останавливает петлю');
+  const c4 = /DONE/.test(st) && L.tl.on && L.tl.wait && /^В твоём ответе нет документа ТВП/.test(seenByModel[2] || '');
+  console.log((c4 ? 'OK   ' : 'FAIL ') + 'ответ без документа → напоминание формата модели; после DONE петля ждёт человека');
   // журнал сессии: пишется по ходу, переживает F5 (новая вкладка того же сайта читает его из IndexedDB)
   await new Promise((r) => setTimeout(r, 300));
   const F5 = tab('tlchat-f5', 'https://tlchat.example/chat', '<!doctype html><body><form><textarea></textarea></form></body>');
@@ -192,7 +192,7 @@ async function tvpLoop(ok) {
 async function tvpLimit(ok) {
   const X = tab('tllim', 'https://tllim.example/chat', '<!doctype html><body><div class="msgs"></div><form><textarea id="in"></textarea><button type="submit" aria-label="Send">→</button></form></body>');
   X.__TAMPEROS_TEST__ = true; X.TextDecoder = TextDecoder;
-  const replies = ['Проверяю.\n```tvp\n!table: a\n| 1 | `!?1 + 1 == 2` |\n```', 'DONE\n- готово'];
+  const replies = ['Проверяю.\n```tvp\n!table: a\n| 1 | `!?1 + 1 == 2` |\n```', 'DONE\n- готово', 'Проверяю 3*3.\n```tvp\n!table: c\n| 1 | `!?3 * 3 == 9` |\n```', 'DONE\n- 3*3 = 9'];
   let turn = 0; const seenByModel = [];
   X.fetch = async () => {
     const text = replies[Math.min(turn, replies.length - 1)]; turn++;
@@ -229,6 +229,15 @@ async function tvpLimit(ok) {
   for (let i = 0; i < 60 && !/DONE/.test(st); i++) { await new Promise((r) => setTimeout(r, 300)); st = L.tl.status; }
   const c2 = /DONE/.test(st) && seenByModel.length === 2 && !L.tl.limit;
   console.log((c2 ? 'OK   ' : 'FAIL ') + 'ручная отправка на паузе = «дальше»: петля продолжила и дошла до DONE');
+  // после DONE человек сам пишет в чат — та же сессия продолжается
+  ta.value = 'Теперь проверь 3*3';
+  X.document.querySelector('button[type=submit]').click();
+  st = '';
+  for (let i = 0; i < 80 && seenByModel.length < 3; i++) await new Promise((r) => setTimeout(r, 300));
+  for (let i = 0; i < 80 && !(seenByModel.length >= 4 && /DONE/.test(L.tl.status)); i++) await new Promise((r) => setTimeout(r, 300));
+  const ses = (await X.__tamperos_s.sAll()).find((x) => x.goal === 'лимит');
+  const c4 = seenByModel.length === 4 && /📊 total: 1\/1/.test(seenByModel[3]) && /\[c\]/.test(seenByModel[3]) && ses && ses.events.some((e) => e.kind === 'human' && /3\*3/.test(e.text)) && L.tl.wait;
+  console.log((c4 ? 'OK   ' : 'FAIL ') + 'после DONE человек написал в чат: та же сессия продолжилась, документ прогнан, снова DONE и ожидание');
   // «взять последний ответ» после F5: потоков нет, ответ модели на экране
   const R = tab('tllim-f5', 'https://tllim.example/chat', '<!doctype html><body><div class="msgs"><div class="msg msg-assistant"><pre><code>!table: b\n| 1 | `!?2 * 2 == 4` |</code></pre></div></div><form><textarea id="in2"></textarea><button type="submit" aria-label="Send">→</button></form></body>');
   R.__TAMPEROS_TEST__ = true; R.TextDecoder = TextDecoder;
@@ -240,7 +249,7 @@ async function tvpLimit(ok) {
   const rs = (await R.__tamperos_s.sAll()).find((x) => x.goal === 'лимит');
   const c3 = /📊 total: 1\/1/.test(sent2[0] || '') && rs && rs.events.some((e) => /подхвачена/.test(e.text || ''));
   console.log((c3 ? 'OK   ' : 'FAIL ') + '«взять последний ответ» после F5: ответ с экрана прогнан, результат отправлен, записано в ту же сессию');
-  return ok && c1 && c2 && c3;
+  return ok && c1 && c2 && c3 && c4;
 }
 // Машина поднимается только по первому запросу: страница, где ничего не прогоняли, Pyodide не грузит.
 
@@ -284,7 +293,7 @@ async function tvpFinal(ok) {
   const c1 = /похоже на итог/.test(st) && seenByModel.length === 1 && finBtn && !finBtn.hidden;
   console.log((c1 ? 'OK   ' : 'FAIL ') + `итог без DONE: напоминание модели не ушло (сообщений ${seenByModel.length}), в окне вопрос: ${st}`);
   finBtn.click();
-  const c2 = !L.tl.on && /закончено тобой/.test(L.tl.status) && seenByModel.length === 1;
+  const c2 = L.tl.wait && /закончено тобой/.test(L.tl.status) && seenByModel.length === 1;
   console.log((c2 ? 'OK   ' : 'FAIL ') + '«закончить» останавливает петлю: ' + L.tl.status);
   return ok && c1 && c2;
 }
