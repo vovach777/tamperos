@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ТамперОС
 // @namespace    tamperos
-// @version      0.1.3
+// @version      0.1.4
 // @description  Харнесс в браузере: находит ТВП-таблицы в ответах любого чата и гоняет их на машине ТамперОС (Pyodide в отдельной вкладке).
 // @match        *://*/*
 // @noframes
@@ -549,7 +549,7 @@
         pre{white-space:pre-wrap;margin:4px 0}
         .st{opacity:.7}
         details summary{cursor:pointer;opacity:.8}
-      </style><div class="w"><b>ТамперОС</b> <button class="go">▶ прогнать ТВП</button><span class="st"></span>
+      </style><div class="w"><b>ТамперОС</b> <button class="go">▶ прогнать ТВП</button><button class="cs" hidden>копировать сводку</button><button class="ca" hidden>копировать всё</button><span class="st"></span>
         <pre class="sum"></pre><details hidden><summary>слоты</summary><pre class="det"></pre></details>
         <details class="sentd" hidden><summary>что мост отправил на машину</summary><pre class="sent"></pre></details></div>`;
       after.insertAdjacentElement('afterend', box);
@@ -570,6 +570,12 @@
       say(`готово, ${new Date().toLocaleTimeString()}`);
       q(box, '.sum').textContent = r.result.summary + `\nисточник: ${source}`;
       const rows = r.result.results || [];
+      // «копировать сводку» — коротко, для пересылки модели: строки 📊 и провалы. «копировать всё» — для диагностики.
+      const fails = rows.filter((x) => !x[4]).map(([t, n, slot, shown]) => `[${t}] строка ${n}: \`${slot}\` → ${shown}`);
+      const short = r.result.summary + (fails.length ? '\n' + fails.join('\n') : '');
+      const full = () => [q(box, '.sum').textContent, '', '— слоты —', q(box, '.det').textContent, '', '— что мост отправил —', q(box, '.sent').textContent].join('\n');
+      const btnCopy = (cls, text) => { const b = q(box, cls); b.hidden = false; b.onclick = () => { copyOut(typeof text === 'function' ? text() : text); say('скопировано'); }; };
+      btnCopy('.cs', short); btnCopy('.ca', full);
       const det = q(box, 'details');
       det.hidden = !rows.length;
       q(box, '.det').textContent = rows.map(([t, n, slot, shown, ok, why]) =>

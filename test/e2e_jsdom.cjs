@@ -22,7 +22,7 @@ function gmFor(tabName, win) {
     GM_removeValueChangeListener: (id) => listeners.delete(id),
     GM_openInTab: (u) => console.log(`[${tabName}] GM_openInTab ${u}`),
     GM_registerMenuCommand: () => {},
-    GM_setClipboard: () => {},
+    GM_setClipboard: (t) => { if (win && win.__clipSink) win.__clipSink(t); },
     GM_listValues: () => [...store.keys()],
   };
 }
@@ -93,6 +93,17 @@ async function lossySite(ok) {
   const c8 = /^DOM \(для этого ответа поток не пойман/.test(again.source);
   console.log((c8 ? 'OK   ' : 'FAIL ') + 'после потока старый ответ всё равно DOM: ' + again.source);
   ok = ok && c7 && c8;
+  // кнопка «копировать сводку» у прогона: в буфер идут только 📊 и провалы
+  let clip = ''; Z.__clipSink = (t) => { clip = t; };
+  const boxes = [...Z.document.querySelectorAll('.tos-box')];
+  const r8box = boxes.find((b) => /r8-alpha/.test(b.shadowRoot.querySelector('.sum').textContent));
+  r8box.shadowRoot.querySelector('.cs').click();
+  const c9 = /^📊 \[r8-alpha\] passed 5\/5/.test(clip) && !/источник/.test(clip);
+  console.log((c9 ? 'OK   ' : 'FAIL ') + 'копировать сводку: ' + JSON.stringify(clip.split('\n')[0]) + ', без источника');
+  r8box.shadowRoot.querySelector('.ca').click();
+  const c10 = /что мост отправил/.test(clip) && /источник: перехват/.test(clip);
+  console.log((c10 ? 'OK   ' : 'FAIL ') + 'копировать всё: сводка, слоты и отправленный документ');
+  ok = ok && c9 && c10;
   const c5 = /total: 14\/14/.test(sum) && /источник: перехват #1/.test(sum) && /⚠ на экране только \d+% текста потока/.test(sum);
   console.log((c5 ? 'OK   ' : 'FAIL ') + 'сайт теряет куски на экране, мост взял документ из перехваченного потока: 14/14');
   const st = t.streamText();
