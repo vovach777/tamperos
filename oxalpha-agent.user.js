@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         oxalpha.com — UTF-8 fix + TVP harness
 // @namespace    oxalpha
-// @version      2.3
+// @version      2.4
 // @description  Port of TamperOS 0.4.7 TVP harness without floating windows or fetch capture: UTF-8/SSE fix, localStorage answer source, Pyodide machine via OxMachine, fullReport, Continue stitching, DONE/Итог, session log, console commands.
 // @match        *://oxalpha.com/*
 // @run-at       document-start
@@ -100,6 +100,7 @@
     return true;
   }
   function paste(text, send) {
+    if (!text) return false;                 // никогда не чистить поле и не жать Enter на пустом
     const ta = setInput(text);
     if (!ta) return false;
     if (send) setTimeout(() => pressSend(ta), 50);
@@ -405,13 +406,20 @@
       } catch (e) { return false; }
     }
   }
+  const idle = (m) => { sStatus(m); return m; };
   const api = Object.assign(stats, {
     loop, lastAnswer: '', lastResult: null, lastPrompt: '', lastDoc: '', lastReport: '', lastDiag: '',
     status: () => W.OxMachine ? W.OxMachine.status() : null,
     start, sendPrompt: start, prompt: start,
     runNow: (immediately) => { const t = lastAnswerRaw(); return t ? onAnswer(t) : null; },
     report: () => loop.lastReport || (W.__oxalphaAgent.lastResult ? fullReport(W.__oxalphaAgent.lastResult, 'localStorage', loop.lastDoc) : ''),
-    sendReport: (immediately) => paste(W.__oxalphaAgent.report(), immediately === true),
+    sendReport: (immediately) => {
+      const st = W.OxMachine && W.OxMachine.status();
+      if (loop.busy || (st && /считает|загрузка|перезапуск/i.test(st.state || ''))) return idle('жду машину: отчёт не отправлен');
+      const rep = api.report();
+      if (!rep) return idle('машина пустая: отчёта ещё нет');
+      return paste(rep, immediately === true) ? 'отчёт ' + (immediately === true ? 'отправлен' : 'в поле ввода') : 'поле ввода не найдено';
+    },
     stop: () => { loop.on = false; sStatus('остановлено вручную'); },
     collectDiag,
     diag: () => { const d = collectDiag(); W.__oxalphaAgent.lastDiag = d; toClipboard(d); console.log(d); return d; },
@@ -477,7 +485,7 @@
       h.addEventListener('pointermove', move); h.addEventListener('pointerup', up);
     });
     sr.querySelector('[data-start]').onclick = () => start().then((r) => toast('промпт вставлен · ' + r.goal.slice(0, 35)));
-    sr.querySelector('[data-report]').onclick = () => { if (!api.report()) return toast('нет отчёта'); paste(api.report(), false); toast('отчёт в поле ввода'); };
+    sr.querySelector('[data-report]').onclick = () => toast(api.sendReport(false));
     sr.querySelector('[data-copy]').onclick = () => { if (!api.lastAnswer) return toast('нет ответа'); toClipboard(api.lastAnswer).then((ok) => toast(ok ? 'ответ скопирован' : 'копирование отклонено')); };
     sr.querySelector('[data-rep]').onclick = () => api.copyReport().then((ok) => toast(ok ? 'отчёт скопирован' : 'копирование отклонено'));
     sr.querySelector('[data-diag]').onclick = () => api.diag();
@@ -486,6 +494,6 @@
   if (document.documentElement) mark(); else document.addEventListener('DOMContentLoaded', mark, {once: true});
   const ui = () => { try { toolbar(); } catch (e) { log('UI: ' + e); } };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', ui, {once: true}); else ui();
-  log('installed v2.3 (TVP harness, no floating windows, auto-send=' + loop.send + ', logs()/copy*())');
+  log('installed v2.4 (TVP harness, no floating windows, auto-send=' + loop.send + ', logs()/copy*())');
   tick();
 })();
