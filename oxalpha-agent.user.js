@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         oxalpha.com — UTF-8 fix + TVP harness
 // @namespace    oxalpha
-// @version      2.4
+// @version      2.5
 // @description  Port of TamperOS 0.4.7 TVP harness without floating windows or fetch capture: UTF-8/SSE fix, localStorage answer source, Pyodide machine via OxMachine, fullReport, Continue stitching, DONE/Итог, session log, console commands.
 // @match        *://oxalpha.com/*
 // @run-at       document-start
@@ -16,7 +16,7 @@
   'use strict';
   const W = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
   const log = (m) => console.log('[oxalpha-agent]', m);
-  const stats = {responses: 0, chunksIn: 0, chunksOut: 0, replacementChars: 0, answers: 0, tvpRuns: 0};
+  const stats = {responses: 0, chunksIn: 0, chunksOut: 0, replacementChars: 0, answers: 0, tvpRuns: 0, debounced: 0};
   const CFGK = 'oxagent.cfg';
   const CFG = Object.assign({pos: null}, (() => {
     try { return JSON.parse(W.localStorage.getItem(CFGK) || '{}') || {}; } catch (_) { return {}; }
@@ -225,18 +225,20 @@
   }
 
   // ---- 5. Session log (IndexedDB tamperos/sessions, same as 0.4.7) ----
+  let dbC = null;
   function sdb() {
     return new Promise((resolve, reject) => {
+      if (dbC) return resolve(dbC);
       try {
         const rq = indexedDB.open('tamperos', 1);
         rq.onupgradeneeded = () => { const d = rq.result; if (!d.objectStoreNames.contains('sessions')) d.createObjectStore('sessions', {keyPath: 'id'}); };
-        rq.onsuccess = () => resolve(rq.result);
+        rq.onsuccess = () => { dbC = rq.result; dbC.onversionchange = () => { dbC.close(); dbC = null; }; resolve(dbC); };
         rq.onerror = () => reject(rq.error);
       } catch (e) { reject(e); }
     });
   }
   function sPut(s) {
-    sdb().then((d) => { try { const tx = d.transaction('sessions', 'readwrite'); tx.objectStore('sessions').put(s); tx.oncomplete = () => d.close(); } catch (_) {} }).catch(() => {});
+    sdb().then((d) => { try { d.transaction('sessions', 'readwrite').objectStore('sessions').put(s); } catch (e) { dbC = null; } }).catch(() => { dbC = null; });
   }
   const pad = (n) => String(n).padStart(2, '0');
   function sNew(goal) {
@@ -255,10 +257,11 @@
   function sStatus(st) { loop.status = st; if (sess) { sess.status = st; sLog('note', {text: st}); } log('статус: ' + st); }
 
   // ---- 6. Answer pipeline ----
-  function captchaVisible() {
+  function captchaVisible(deep) {
     try {
       if (document.querySelector('.cf-turnstile, iframe[src*="challenges.cloudflare.com"], [data-captcha]')) return true;
-      if (document.body && /turnstile|проверка, что вы|verify you are human/i.test(document.body.innerText.slice(-2000))) return true;
+      // innerText форсит layout — только по запросу диагностики, не на каждом ответе во время стрима
+      if (deep && document.body && /turnstile|проверка, что вы|verify you are human/i.test(document.body.innerText.slice(-2000))) return true;
     } catch (_) {}
     return false;
   }
@@ -359,13 +362,25 @@
   }
 
   let seen = W.localStorage.getItem('chattest_chats') || '';
+  let seenAns = lastAnswerRaw(), candAns = '', ansTimer = 0;
+  // Storage меняется на каждом состоянии сайта, включая стрим. Дедупликация по тексту
+  // последнего ответа + 600 мс тишины: один ответ = один прогон, без шторма машин во время потока.
   function tick() {
     try {
       const raw = W.localStorage.getItem('chattest_chats') || '';
       if (raw !== seen) {
         seen = raw;
         const text = lastAnswerRaw();
-        if (text) onAnswer(text);
+        if (text === seenAns) stats.debounced++;
+        if (text && text !== seenAns && text !== candAns) {
+          candAns = text;
+          clearTimeout(ansTimer);
+          ansTimer = W.setTimeout(() => {
+            const cur = lastAnswerRaw();
+            if (cur === candAns && cur !== seenAns) { seenAns = cur; onAnswer(cur); }
+            candAns = '';
+          }, 600);
+        }
       }
     } catch (e) { log('tick: ' + e); }
     W.setTimeout(tick, 400);
@@ -375,7 +390,7 @@
   function collectDiag() {
     const out = [];
     const add = (k, v) => out.push(`### ${k}\n${typeof v === 'string' ? v : JSON.stringify(v, null, 2)}`);
-    add('Мета', {url: location.href, title: document.title, at: new Date().toISOString(), captcha: captchaVisible()});
+    add('Мета', {url: location.href, title: document.title, at: new Date().toISOString(), captcha: captchaVisible(true)});
     const overlays = [];
     qsa('[role="dialog"], [role="alertdialog"], .modal, .ox-verify-modal, .ox-continue-bar, .msg-error, .cf-turnstile, iframe[src*="challenges.cloudflare.com"]').forEach((e) => {
       const r = e.getBoundingClientRect();
@@ -494,6 +509,6 @@
   if (document.documentElement) mark(); else document.addEventListener('DOMContentLoaded', mark, {once: true});
   const ui = () => { try { toolbar(); } catch (e) { log('UI: ' + e); } };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', ui, {once: true}); else ui();
-  log('installed v2.4 (TVP harness, no floating windows, auto-send=' + loop.send + ', logs()/copy*())');
+  log('installed v2.5 (TVP harness, no floating windows, auto-send=' + loop.send + ', logs()/copy*())');
   tick();
 })();
