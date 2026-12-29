@@ -120,7 +120,7 @@ git push origin tos2
 - CSP разрешает `worker-src blob:` и `connect-src/script-src cdn.jsdelivr.net`;
 - источник не обязан быть потоковым — можно читать готовый ответ после окончания генерации.
 
-### 2.5 Консольный харнесс (v2.0), без плавающих окон
+### 2.5 Консольный харнесс (v2.3), без плавающих окон
 
 Плавающих окон и панели результата **нет вообще**. Есть только компактная полоска иконок рядом с полем ввода (`⋮⋮` — перетащить, позиция в `oxagent.cfg`):
 
@@ -128,7 +128,8 @@ git push origin tos2
 |---|---|
 | `▶` | `__oxalphaAgent.start()` — вставить стартовый промпт (без отправки) |
 | `⌨` | `__oxalphaAgent.sendReport(false)` — вставить полный отчёт машины в поле |
-| `⎘` | скопировать последний сырой ответ |
+| `⎘` | `__oxalphaAgent.copyLastAnswer()` — скопировать последний сырой ответ |
+| `⧉` | `__oxalphaAgent.copyReport()` — скопировать полный отчёт машины в буфер |
 | `ⓘ` | `__oxalphaAgent.diag()` — снимок капчи / «Продолжить» / ошибок / кнопок / последних сообщений в буфер и консоль |
 
 **Команды из консоли F12:**
@@ -137,13 +138,21 @@ git push origin tos2
 __oxalphaAgent.start('проверить машину')       // immediately=false: только вставить в поле
 __oxalphaAgent.start('проверить машину', true) // сразу отправить самому
 __oxalphaAgent.report()                        // полный отчёт (сводка + слоты + «что мост отправил»)
+__oxalphaAgent.copyReport()                    // тот же отчёт → буфер обмена
 __oxalphaAgent.sendReport(false)               // вставить отчёт в поле, не отправляя
 __oxalphaAgent.sendReport(true)                // вставить и отправить вручную
 __oxalphaAgent.runNow()                        // прогнать последний ответ ещё раз
-__oxalphaAgent.diag()                          // сведения о странице
+__oxalphaAgent.logs()                          // лог текущей сессии (IndexedDB tamperos/sessions)
+__oxalphaAgent.logs(true)                      // лог всех сессий
+__oxalphaAgent.copyLogs()                      // лог текущей сессии → буфер обмена
+__oxalphaAgent.copyLogs(true)                  // лог всех сессий → буфер обмена
+__oxalphaAgent.diag()                          // сведения о странице → буфер + консоль
+__oxalphaAgent.copyDiag()                      // только в буфер обмена
 __oxalphaAgent.stop()                          // остановить петлю
 __oxalphaAgent.session()                       // текущая сессия из IndexedDB tamperos/sessions
 ```
+
+`copy*` возвращают `Promise<boolean>` и работают даже без доступа к `navigator.clipboard` (фолбэк через скрытый `<textarea>` + `document.execCommand('copy')`).
 
 `start(task, immediately)`: цель = `task` → текст поля ввода → `исследуй окружение и дай отчёт`. При `immediately === true` промпт отправляется сразу; иначе остаётся в поле.
 
@@ -179,8 +188,11 @@ __oxalphaAgent.session()                       // текущая сессия и
 | `replacementChars` | `U+FFFD` в пересобранном потоке (должно быть `0`) |
 | `answers` / `tvpRuns` | новых ответов из localStorage / запусков машины |
 | `lastAnswer` | последний сырой текст ответа |
+| `lastResult` / `lastReport` / `lastDiag` | результат последнего прогона / отчёт / диагностический снимок |
 | `status()` | то же, что `OxMachine.status()` (или `null`) |
 | `runNow()` | повторно прогнать `lastAnswer` вручную |
+| `logs(all)` / `copyLogs(all)` | лог сессий из IndexedDB / тот же лог в буфер |
+| `copyReport()` / `copyDiag()` | отчёт / диагностика в буфер обмена |
 
 ## 4. Формат инструкций для машины (ТВП)
 

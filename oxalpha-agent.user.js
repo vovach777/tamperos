@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         oxalpha.com — UTF-8 fix + TVP harness
 // @namespace    oxalpha
-// @version      2.2
+// @version      2.3
 // @description  Port of TamperOS 0.4.7 TVP harness without floating windows or fetch capture: UTF-8/SSE fix, localStorage answer source, Pyodide machine via OxMachine, fullReport, Continue stitching, DONE/Итог, session log, console commands.
 // @match        *://oxalpha.com/*
 // @run-at       document-start
@@ -393,6 +393,18 @@
     add('Агент / петля / машина', Object.assign({}, stats, {loop: Object.assign({}, loop, {busy: undefined}), machine: W.OxMachine ? W.OxMachine.status() : null}));
     return out.join('\n\n');
   }
+  async function toClipboard(text) {
+    try { await navigator.clipboard.writeText(text); return true; }
+    catch (_) {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text; ta.style.cssText = 'position:fixed;left:-9999px;top:0';
+        document.body.appendChild(ta); ta.select();
+        const ok = document.execCommand('copy');
+        ta.remove(); return ok;
+      } catch (e) { return false; }
+    }
+  }
   const api = Object.assign(stats, {
     loop, lastAnswer: '', lastResult: null, lastPrompt: '', lastDoc: '', lastReport: '', lastDiag: '',
     status: () => W.OxMachine ? W.OxMachine.status() : null,
@@ -402,8 +414,11 @@
     sendReport: (immediately) => paste(W.__oxalphaAgent.report(), immediately === true),
     stop: () => { loop.on = false; sStatus('остановлено вручную'); },
     collectDiag,
-    diag: () => { const d = collectDiag(); W.__oxalphaAgent.lastDiag = d; navigator.clipboard.writeText(d).catch(() => {}); console.log(d); return d; },
+    diag: () => { const d = collectDiag(); W.__oxalphaAgent.lastDiag = d; toClipboard(d); console.log(d); return d; },
     session: () => sess,
+    copyReport: () => toClipboard(api.report()).then((ok) => { console.log('[oxalpha-agent] отчёт в буфере:', ok); return ok; }),
+    copyLogs: (all) => api.logs(all).then((t) => toClipboard(t).then((ok) => { console.log('[oxalpha-agent] лог в буфере:', ok, t.length + ' симв.'); return ok; })),
+    copyDiag: () => { const d = collectDiag(); W.__oxalphaAgent.lastDiag = d; return toClipboard(d).then((ok) => { console.log('[oxalpha-agent] диагностика в буфере:', ok); return ok; }); },
     // Лог машины из IndexedDB tamperos/sessions: по умолчанию текущая сессия, all=true — все.
     logs: (all) => new Promise((resolve) => {
       try {
@@ -447,6 +462,7 @@
       '<button data-start title="Вставить стартовый промпт: цель из поля ввода (пусто → исследуй окружение и дай отчёт)">▶</button>' +
       '<button data-report title="Вставить полный отчёт машины в поле ввода (без отправки)">⌨</button>' +
       '<button data-copy title="Скопировать последний ответ">⎘</button>' +
+      '<button data-rep title="Скопировать полный отчёт машины в буфер">⧉</button>' +
       '<button data-diag title="Собрать сведения о странице (капча / Продолжить / ошибки) в буфер">ⓘ</button>' +
       '<span class="st"></span></div>';
     const h = sr.querySelector('.h');
@@ -462,13 +478,14 @@
     });
     sr.querySelector('[data-start]').onclick = () => start().then((r) => toast('промпт вставлен · ' + r.goal.slice(0, 35)));
     sr.querySelector('[data-report]').onclick = () => { if (!api.report()) return toast('нет отчёта'); paste(api.report(), false); toast('отчёт в поле ввода'); };
-    sr.querySelector('[data-copy]').onclick = () => { if (!api.lastAnswer) return toast('нет ответа'); navigator.clipboard.writeText(api.lastAnswer); toast('ответ скопирован'); };
+    sr.querySelector('[data-copy]').onclick = () => { if (!api.lastAnswer) return toast('нет ответа'); toClipboard(api.lastAnswer).then((ok) => toast(ok ? 'ответ скопирован' : 'копирование отклонено')); };
+    sr.querySelector('[data-rep]').onclick = () => api.copyReport().then((ok) => toast(ok ? 'отчёт скопирован' : 'копирование отклонено'));
     sr.querySelector('[data-diag]').onclick = () => api.diag();
   }
   const mark = () => { try { document.documentElement.setAttribute('data-oxagent', '2'); } catch (_) {} };
   if (document.documentElement) mark(); else document.addEventListener('DOMContentLoaded', mark, {once: true});
   const ui = () => { try { toolbar(); } catch (e) { log('UI: ' + e); } };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', ui, {once: true}); else ui();
-  log('installed v2.2 (TVP harness, no floating windows, auto-send=' + loop.send + ', logs())');
+  log('installed v2.3 (TVP harness, no floating windows, auto-send=' + loop.send + ', logs()/copy*())');
   tick();
 })();
