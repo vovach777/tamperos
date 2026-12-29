@@ -55,9 +55,9 @@ oxalpha.com /chat
 
 1. Chrome: `chrome://extensions` → Tampermonkey → «Сведения» → включить **«Разрешить пользовательские скрипты»**.
 2. Отключить старые скрипты: `tamperos.user.js`, `oxalpha-utf8-fix.user.js`, `tamperos-copy.user.js`, `oxalpha-agent.user.js` / `ox-machine-lib.user.js` из прошлых экспериментов, чтобы не было двух окон и двойного перехвата.
-3. Установить **оба** скрипта с `main` (порядок не важен):
-   - `https://raw.githubusercontent.com/vovach777/tamperos/main/ox-machine-lib.user.js`
-   - `https://raw.githubusercontent.com/vovach777/tamperos/main/oxalpha-agent.user.js`
+3. Установить **оба** скрипта с `tos2` (порядок не важен):
+   - `https://raw.githubusercontent.com/vovach777/tamperos/tos2/ox-machine-lib.user.js`
+   - `https://raw.githubusercontent.com/vovach777/tamperos/tos2/oxalpha-agent.user.js`
 4. Перезагрузить `https://oxalpha.com/chat`.
 5. Проверить консоль (F12):
    ```
@@ -72,7 +72,7 @@ oxalpha.com /chat
 ```bash
 git clone https://github.com/vovach777/tamperos.git
 cd tamperos
-git checkout main          # или tos2
+git checkout tos2
 node --check ox-machine-lib.user.js
 node --check oxalpha-agent.user.js
 ```
@@ -97,10 +97,10 @@ NODE_PATH=... node test/idle_cost.cjs ox-machine-lib.user.js 60
 git status --short
 git add README-TOS2.md ox-machine-lib.user.js oxalpha-agent.user.js
 git commit -m "..."
-git push origin main
+git push origin tos2
 ```
 
-`main` и `tos2` — публичные ветки; raw-ссылки `.../main/<файл>` и `.../tos2/<файл>` отдаются сразу после пуша (проверить: `curl -I https://raw.githubusercontent.com/vovach777/tamperos/main/ox-machine-lib.user.js`).
+Ветка `tos2` — публичная; raw-ссылки `.../tos2/<файл>` отдаются сразу после пуша (проверить: `curl -I https://raw.githubusercontent.com/vovach777/tamperos/tos2/ox-machine-lib.user.js`).
 
 ### 2.4 Разворачивание на другом сайте
 
@@ -223,4 +223,4 @@ OxMachine.stop()               // остановить воркер
 - `ox-machine-lib.user.js` — изолированная машина (ядро из `tamperos.user.js` строк 259–370 + публичный API).
 - `oxalpha-agent.user.js` — адаптер oxalpha: UTF-8 рефрейм, `localStorage`, ТВП, панель.
 - `README-TOS2.md` — эта документация.
-- Прочие файлы (`worker.js`, `runner_tamperos.py`, `hxbrowser/`, `test/`, `tools/`) — общие с `main`.
+- Прочие файлы (`worker.js`, `runner_tamperos.py`, `hxbrowser/`, `test/`, `tools/`) — не изменены относительно `main`.
