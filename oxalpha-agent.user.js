@@ -128,6 +128,7 @@
     stats.tvpRuns++;
     try {
       const r = await M.runTvp(doc);
+      W.__oxalphaAgent.lastResult = r.result || null;
       const out = r.ok ? (r.result && r.result.summary) || 'готово' : 'ошибка машины: ' + r.error;
       showResult(out);
     } catch (e) { showResult('ошибка машины: ' + (e.message || e)); }
