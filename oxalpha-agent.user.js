@@ -321,6 +321,18 @@
     return b;
   }
 
+  // Протокол: слот сохраняет значение в prep__<таблица>__<N> только внутри этого прогона.
+  // Модель значения не видит сама — мост обязан вернуть их отчётом (как fullReport в 0.4.x).
+  function reportOf(r) {
+    const res = r && r.result;
+    if (!res) return 'ошибка машины: ' + ((r && r.error) || 'нет результата');
+    const slots = (res.results || []).map((x) => {
+      const [t, n, slot, shown, ok, why] = x;
+      return `${ok ? '✓' : '✗'} [${t}] ${n}: ${slot}  →  ${shown}${why && why !== shown ? '  (' + why + ')' : ''}`;
+    }).join('\n');
+    return (res.summary || 'готово') + (slots ? '\n' + slots : '') + (res.journal ? '\njournal = ' + res.journal : '');
+  }
+
   async function onAnswer(text) {
     stats.answers++;
     W.__oxalphaAgent.lastAnswer = text;
@@ -335,7 +347,7 @@
     try {
       const r = await M.runTvp(doc);
       W.__oxalphaAgent.lastResult = r.result || null;
-      const out = r.ok ? (r.result && r.result.summary) || 'готово' : 'ошибка машины: ' + r.error;
+      const out = reportOf(r);
       if (AUTO_SEND && CFG.autoSend && pasteIntoComposer(out, true)) {
         log('результат вставлен и отправлен в чат');
         toast('результат отправлен в чат');
