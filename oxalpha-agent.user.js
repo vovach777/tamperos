@@ -153,6 +153,8 @@
     W.setTimeout(tick, 400);
   }
   W.__oxalphaAgent.runNow = () => onAnswer(W.__oxalphaAgent.lastAnswer);
+  const mark = () => { try { document.documentElement.setAttribute('data-oxagent', '1'); } catch (_) {} };
+  if (document.documentElement) mark(); else document.addEventListener('DOMContentLoaded', mark, {once: true});
   log('installed (UTF-8 fix + Copy/localStorage → OxMachine)');
   tick();
 })();

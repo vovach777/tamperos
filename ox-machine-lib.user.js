@@ -151,5 +151,7 @@
     onStatus: (cb) => { listeners.add(cb); return () => listeners.delete(cb); },
     stop
   });
+  const mark = () => { try { document.documentElement.setAttribute('data-oxmachine', '1'); } catch (_) {} };
+  if (document.documentElement) mark(); else document.addEventListener('DOMContentLoaded', mark, {once: true});
   L('library ready (lazy Pyodide; first runTvp() boots the worker)');
 })();
