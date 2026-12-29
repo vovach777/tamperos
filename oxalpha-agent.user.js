@@ -1,37 +1,31 @@
 // ==UserScript==
-// @name         oxalpha.com — UTF-8 fix + TVP agent
+// @name         oxalpha.com — UTF-8 fix + TVP harness
 // @namespace    oxalpha
-// @version      1.2
-// @description  Thin site adapter: fixes /api/chat UTF-8/SSE decoding, reads exact raw replies from localStorage (Copy button source), runs TVP docs via OxMachine and returns the report to the chat.
+// @version      2.0
+// @description  Port of TamperOS 0.4.7 TVP harness without floating windows or fetch capture: UTF-8/SSE fix, localStorage answer source, Pyodide machine via OxMachine, fullReport, Continue stitching, DONE/Итог, session log, console commands.
 // @match        *://oxalpha.com/*
 // @run-at       document-start
 // @grant        unsafeWindow
 // ==/UserScript==
 //
-// Depends on: ox-machine-lib.user.js (exposes unsafeWindow.OxMachine).
-// Layer split: library = Pyodide/ТВП machine; this file = site plumbing + compact UI.
+// Depends on: ox-machine-lib.user.js (unsafeWindow.OxMachine).
+// No floating result windows: everything is in console + a small icon toolbar near the composer.
+// Auto-send of machine reports is OFF (captcha); start(task, true) sends only the starter prompt explicitly.
 
 (function () {
   'use strict';
   const W = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
   const log = (m) => console.log('[oxalpha-agent]', m);
   const stats = {responses: 0, chunksIn: 0, chunksOut: 0, replacementChars: 0, answers: 0, tvpRuns: 0};
-  W.__oxalphaAgent = Object.assign(stats, {
-    lastAnswer: '', lastResult: null,
-    status: () => W.OxMachine ? W.OxMachine.status() : null
-  });
   const CFGK = 'oxagent.cfg';
-  // Автоотправка отключена наглухо: она провоцирует Turnstile, после чего машина гоняет
-  // документ поверх капчи/ошибки. Пока не сделаем детекцию капчи и задержку >=3 с.
-  const AUTO_SEND = false;
-  const CFG = Object.assign({autoSend: false, boxOpen: false, pos: {}}, (() => {
+  const CFG = Object.assign({pos: null}, (() => {
     try { return JSON.parse(W.localStorage.getItem(CFGK) || '{}') || {}; } catch (_) { return {}; }
   })());
-  CFG.autoSend = false; // переопределяем сохранённое true от прежних версий
   const saveCfg = () => { try { W.localStorage.setItem(CFGK, JSON.stringify(CFG)); } catch (_) {} };
-  saveCfg();
+  const loop = {on: false, busy: false, goal: '', send: false, steps: 0, reminds: 0, cont: null, seen: '', status: 'не запущена', lastPrompt: '', lastDoc: '', lastReport: ''};
+  let sess = null;
 
-  // ---- 1. Root-cause fix: complete UTF-8 + complete SSE frames for /api/chat ----
+  // ---- 1. Root-cause UTF-8 / SSE fix for /api/chat (unchanged, proven) ----
   const origFetch = W.fetch;
   if (typeof origFetch === 'function' && !origFetch.__oxAgent) {
     const ResponseC = W.Response, StreamC = W.ReadableStream, DecC = W.TextDecoder, EncC = W.TextEncoder;
@@ -82,59 +76,51 @@
     W.fetch = wrapped;
   }
 
-  // ---- 2. Composer helpers ----
+  // ---- 2. Composer + DOM helpers (ported from 0.4.7) ----
   const findInput = () => document.querySelector('.chat-area textarea:not([readonly])') ||
     document.querySelector('textarea:not([readonly])');
-  function pasteIntoComposer(text, send) {
+  const readInput = () => { const ta = findInput(); return ta ? ta.value : ''; };
+  function setInput(text) {
     const ta = findInput();
-    if (!ta) return false;
+    if (!ta) return null;
     const proto = W.HTMLTextAreaElement ? W.HTMLTextAreaElement.prototype : HTMLTextAreaElement.prototype;
-    Object.getOwnPropertyDescriptor(proto, 'value').set.call(ta, text);
+    const desc = proto && Object.getOwnPropertyDescriptor(proto, 'value');
+    if (desc && desc.set) desc.set.call(ta, text); else ta.value = text;
     ta.dispatchEvent(new W.Event('input', {bubbles: true}));
     ta.style.height = 'auto';
     ta.style.height = Math.min(ta.scrollHeight, 144) + 'px';
+    return ta;
+  }
+  function pressSend(ta) {
+    if (!ta) return false;
     ta.focus();
-    if (send) {
-      // Enter (without Shift) is the site's send shortcut; .send-btn is the fallback.
-      ta.dispatchEvent(new W.KeyboardEvent('keydown', {key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true}));
-      const btn = document.querySelector('.send-btn:not([disabled])');
-      if (btn && ta.value === text) btn.click();
-    }
+    ta.dispatchEvent(new W.KeyboardEvent('keydown', {key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true}));
+    const btn = document.querySelector('.send-btn:not([disabled])');
+    if (btn && ta.value === readInput()) btn.click();
     return true;
   }
-
-  // ---- 3. Starter prompt: goal = composer text, or default "исследуй окружение и дай отчёт" ----
-  const FALLBACK_PROMPT = (goal) =>
-    'Ты подключена к реальной машине. Документы ТВП выполняются, результат приходит следующим сообщением.\n' +
-    'ФОРМАТ: весь документ одним блоком кода; !init: ключ=значение; !def имя() без двоеточия; !table: имя перед таблицей; ' +
-    'слот в ячейке — `!выражение` или `!?проверка`; | внутри слота пиши как \\|; доступны js и await.\n' +
-    'ПРАВИЛА: не выдумывай результаты; один документ на ответ; DONE и итог когда цель достигнута.\n\nЦЕЛЬ: ' + goal;
-  let promptTpl = null;
-  async function buildStartPrompt(goal) {
-    if (!promptTpl) {
-      try {
-        const src = await (await fetch('https://raw.githubusercontent.com/vovach777/tamperos/main/tamperos.user.js')).text();
-        const i = src.indexOf('const TL_PROMPT =');
-        const a = src.indexOf('`', i), b = src.indexOf('`;', a + 1);
-        if (i < 0 || a < 0 || b < 0) throw new Error('TL_PROMPT not found');
-        promptTpl = src.slice(a, b + 1);
-      } catch (e) { log('TL_PROMPT из git не взят, использую встроенный: ' + e); promptTpl = null; }
-    }
-    if (!promptTpl) return FALLBACK_PROMPT(goal);
-    try { return new Function('goal', 'return ' + promptTpl)(goal); }
-    catch (e) { return FALLBACK_PROMPT(goal); }
+  function paste(text, send) {
+    const ta = setInput(text);
+    if (!ta) return false;
+    if (send) setTimeout(() => pressSend(ta), 50);
+    return true;
   }
-  async function insertStartPrompt() {
-    const ta = findInput();
-    if (!ta) { toast('поле ввода не найдено'); return; }
-    const goal = ta.value.trim() || 'исследуй окружение и дай отчёт';
-    const prompt = await buildStartPrompt(goal);
-    pasteIntoComposer(prompt, false);
-    log(`стартовый промпт вставлен, цель: «${goal}», ${prompt.length} симв.`);
-    toast('промпт вставлен · цель: ' + goal.slice(0, 40));
+  const label = (e) => String((e.getAttribute('aria-label') || '') + ' ' + (e.getAttribute('title') || '') + ' ' + (e.textContent || '')).trim();
+  const qsa = (s) => { try { return Array.from(document.querySelectorAll(s)); } catch (_) { return []; } };
+  const lastOfSel = (s) => { const n = qsa(s); return n.length ? n[n.length - 1] : null; };
+  const CONT_LABEL = /^\s*(продолжить|продолжить генерацию|continue|continue generating)\s*$/i;
+  const LIMIT_TEXT = /reached the length limit|length limit|достигнут лимит длины|ответ обрезан по длине/i;
+  const tlClicked = new WeakSet();
+  function contBtn() {
+    const la = lastOfSel('.msg-assistant');
+    const inLast = (b) => !la || la.contains(b);
+    const site = qsa('.ox-continue-btn').filter((x) => !x.disabled && inLast(x));
+    if (site.length) return site[site.length - 1];
+    if (!la) return null;
+    return Array.from(la.querySelectorAll('button,[role=button]')).filter((b) => !b.disabled && CONT_LABEL.test(label(b))).pop() || null;
   }
 
-  // ---- 4. Answer source: localStorage.chattest_chats (= exact t.content of Copy button) ----
+  // ---- 3. ТВП format helpers (ported verbatim from 0.4.7) ----
   const RAW_SLOT = /^\s*\|.*`!.+`.*\|\s*$/m;
   function fences(md) {
     const out = [], re = /```[^\n]*\n([\s\S]*?)(?:```|$)/g;
@@ -146,251 +132,324 @@
     if (fs.length) return fs[fs.length - 1];
     return RAW_SLOT.test(text) ? text : null;
   }
-  // Грубая примета капчи/чека: не гоняем документ поверх проверки.
-  const captchaVisible = () => {
+  // DOM fallback: собрать таблицы и код из последнего ответа, если в storage нет сырого текста.
+  function docFromDOM() {
+    const la = lastOfSel('.msg-assistant');
+    if (!la) return null;
+    const prose = la.querySelector('.prose') || la;
+    const tables = Array.from(prose.querySelectorAll('table')).map((t) => {
+      const rows = Array.from(t.querySelectorAll('tr')).map((tr) =>
+        '| ' + Array.from(tr.querySelectorAll('th,td')).map((c) => (c.textContent || '').trim().replace(/\|/g, '\\|')).join(' | ') + ' |');
+      return rows.join('\n');
+    });
+    const text = prose.innerText || prose.textContent || '';
+    const init = (text.match(/^!init:[^\n]*/gm) || []).join('\n');
+    const doc = [init, ...tables].filter(Boolean).join('\n\n');
+    return RAW_SLOT.test(doc) ? doc : null;
+  }
+  const tlIsDone = (text) => /(^|[^A-Za-z_])DONE([^A-Za-z_]|$)/.test(text);
+  const tlLooksFinal = (text) => /(^|\n)[\s#>*_\-]*(итог|итоги|вывод|выводы|резюме|summary|conclusion)(?![\p{L}])/iu.test(text);
+  function whyNoDoc(text) {
+    if (!fences(text).length && !/\|/.test(text)) return 'нет ни блока кода, ни таблицы';
+    if (/(^|\|)\s*!\??[^`|]+\|/m.test(text) && !/`!/.test(text)) return 'слоты без обратных кавычек';
+    if (!/!table:/.test(text)) return 'нет строки !table:';
+    return 'нет ни одного слота `!…` в таблице';
+  }
+  const TL_REMIND = 'В твоём ответе нет документа ТВП, машине нечего выполнять. Напоминаю формат: весь документ одним блоком кода; !table: имя перед таблицей; слот — ячейка с кодом в обратных кавычках: `!выражение` или `!?проверка`; многострочное — в !def имя() без двоеточия. Если цель уже достигнута — напиши слово DONE и итог списком, документ тогда не нужен.';
+  function slotsText(res) {
+    return (res.results || []).map((x) => {
+      const [t, n, slot, shown, ok, why] = x;
+      return `${ok ? '✓' : '✗'} [${t}] ${n}: ${slot}  →  ${shown}${why && why !== shown ? '  (' + why + ')' : ''}`;
+    }).join('\n') + (res.journal ? `\njournal = ${res.journal}` : '');
+  }
+  function shortReport(res) {
+    const fails = (res.results || []).filter((x) => !x[4]).map(([t, n, slot, shown]) => `[${t}] строка ${n}: \`${slot}\` → ${shown}`);
+    return res.summary + (fails.length ? '\n' + fails.join('\n') : '');
+  }
+  function fullReport(res, source, doc) {
+    return [res.summary + `\nисточник: ${source}`, '', '— слоты —', slotsText(res), '', '— что мост отправил —', `[источник: ${source}]\n` + doc].join('\n');
+  }
+  function tlGlue(parts) {
+    const clean = (t) => String(t).replace(/\n?[>\s]*⚠?\uFE0F?\s*The response reached the length limit[^\n]*\n?\s*$/i, '');
+    let out = clean(parts[0]);
+    for (const p0 of parts.slice(1)) {
+      let p = clean(p0);
+      const open = ((out.match(/^\s*(```|~~~)/gm) || []).length % 2) === 1;
+      if (open) p = p.replace(/^\s*(```|~~~)[^\n]*\n/, '');
+      out += p;
+    }
+    return out;
+  }
+  function tlTruncated(text) {
+    const b = contBtn();
+    if (b && !tlClicked.has(b)) return 'в ответе кнопка «Продолжить»';
+    const la = lastOfSel('.msg-assistant');
+    if (LIMIT_TEXT.test(String(text).slice(-400)) || (la && la !== tl.truncEl && LIMIT_TEXT.test((la.textContent || '').slice(-400)))) return 'в конце ответа сказано про лимит длины';
+    return '';
+  }
+
+  // ---- 4. Starter prompt (TL_PROMPT from git + goal from composer / task) ----
+  const FALLBACK_PROMPT = (goal) =>
+    'Ты подключена к реальной машине. Документы ТВП выполняются, результат приходит следующим сообщением.\n' +
+    'ФОРМАТ: весь документ одним блоком кода; !init: ключ=значение; !def имя() без двоеточия; !table: имя перед таблицей; ' +
+    'слот в ячейке — `!выражение` или `!?проверка`; | внутри слота пиши как \\|; доступны js и await.\n' +
+    'ПРАВИЛА: не выдумывай результаты; один документ на ответ; DONE и итог когда цель достигнута.\n\nЦЕЛЬ: ' + goal;
+  let promptTpl = null;
+  async function buildPrompt(goal) {
+    if (!promptTpl) {
+      try {
+        const src = await (await fetch('https://raw.githubusercontent.com/vovach777/tamperos/main/tamperos.user.js')).text();
+        const i = src.indexOf('const TL_PROMPT =');
+        const a = src.indexOf('`', i), b = src.indexOf('`;', a + 1);
+        if (i < 0 || a < 0 || b < 0) throw new Error('TL_PROMPT not found');
+        promptTpl = src.slice(a, b + 1);
+      } catch (e) { log('TL_PROMPT из git не взят, встроенный: ' + e); promptTpl = null; }
+    }
+    if (!promptTpl) return FALLBACK_PROMPT(goal);
+    try { return new Function('goal', 'return ' + promptTpl)(goal); }
+    catch (e) { return FALLBACK_PROMPT(goal); }
+  }
+  // start(task, immediately=false): цель = task || поле ввода || «исследуй окружение и дай отчёт».
+  // immediately === true → промпт вставляется И сразу отправляется; иначе только вставляется.
+  async function start(task, immediately) {
+    const goal = String(task || readInput() || 'исследуй окружение и дай отчёт').trim();
+    const prompt = await buildPrompt(goal);
+    W.__oxalphaAgent.lastPrompt = prompt;
+    loop.on = true; loop.status = immediately === true ? 'стартовый промпт отправлен' : 'стартовый промпт в поле ввода';
+    loop.steps = 0; loop.reminds = 0; loop.cont = null;
+    sNew(goal); sLog('sent', {what: 'стартовый промпт', text: prompt});
+    const ok = paste(prompt, immediately === true);
+    log(`start: цель «${goal}», ${prompt.length} симв., immediately=${immediately === true}, вставка=${ok}`);
+    return {ok, goal, prompt, sent: immediately === true};
+  }
+
+  // ---- 5. Session log (IndexedDB tamperos/sessions, same as 0.4.7) ----
+  function sdb() {
+    return new Promise((resolve, reject) => {
+      try {
+        const rq = indexedDB.open('tamperos', 1);
+        rq.onupgradeneeded = () => { const d = rq.result; if (!d.objectStoreNames.contains('sessions')) d.createObjectStore('sessions', {keyPath: 'id'}); };
+        rq.onsuccess = () => resolve(rq.result);
+        rq.onerror = () => reject(rq.error);
+      } catch (e) { reject(e); }
+    });
+  }
+  function sPut(s) {
+    sdb().then((d) => { try { const tx = d.transaction('sessions', 'readwrite'); tx.objectStore('sessions').put(s); tx.oncomplete = () => d.close(); } catch (_) {} }).catch(() => {});
+  }
+  const pad = (n) => String(n).padStart(2, '0');
+  function sNew(goal) {
+    const d = new Date();
+    sess = {id: `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`,
+      host: location.host, url: location.href, goal, started: d.toISOString(), updated: d.toISOString(), status: 'идёт', steps: 0, events: []};
+    sPut(sess);
+    return sess;
+  }
+  function sLog(kind, o) {
+    if (!sess) return;
+    sess.events.push(Object.assign({t: new Date().toISOString(), kind}, o));
+    sess.updated = new Date().toISOString(); sess.steps = loop.steps;
+    sPut(sess);
+  }
+  function sStatus(st) { loop.status = st; if (sess) { sess.status = st; sLog('note', {text: st}); } log('статус: ' + st); }
+
+  // ---- 6. Answer pipeline ----
+  function captchaVisible() {
     try {
       if (document.querySelector('.cf-turnstile, iframe[src*="challenges.cloudflare.com"], [data-captcha]')) return true;
       if (document.body && /turnstile|проверка, что вы|verify you are human/i.test(document.body.innerText.slice(-2000))) return true;
     } catch (_) {}
     return false;
-  };
-
-  // ---- 4b. Diagnostic snapshot: captcha / Continue / errors / state ----
-  function collectDiag() {
-    const out = [];
-    const add = (k, v) => out.push(`### ${k}\n${typeof v === 'string' ? v : JSON.stringify(v, null, 2)}`);
-    add('Мета', {url: location.href, title: document.title, at: new Date().toISOString(), captcha: captchaVisible()});
-    const overlays = [];
-    try {
-      document.querySelectorAll('[role="dialog"], [role="alertdialog"], .modal, .ox-verify-modal, .ox-continue-bar, .msg-error, .cf-turnstile, iframe[src*="challenges.cloudflare.com"]').forEach((e) => {
-        const r = e.getBoundingClientRect();
-        if (r.width === 0 && r.height === 0) return;
-        overlays.push({
-          tag: e.tagName, cls: String(e.className || '').slice(0, 120), id: e.id || '',
-          text: String(e.innerText || e.getAttribute('title') || '').trim().slice(0, 400),
-          size: [Math.round(r.width), Math.round(r.height)],
-          style: String(e.getAttribute('style') || '').slice(0, 120)
-        });
-      });
-    } catch (e) { overlays.push({error: String(e)}); }
-    add('Оверлеи / капча / ошибки', overlays.slice(0, 12));
-    const btns = [];
-    try {
-      document.querySelectorAll('button, a[role="button"], [data-tip]').forEach((e) => {
-        const t = String((e.getAttribute('aria-label') || '') + ' ' + (e.getAttribute('title') || '') + ' ' + (e.textContent || '')).trim();
-        if (/продолжить|continue|проверить|verify|капча|ошибк|retry|повтор|лимит|conflict/i.test(t)) {
-          btns.push({text: t.slice(0, 120), cls: String(e.className || '').slice(0, 100), disabled: !!e.disabled});
-        }
-      });
-    } catch (e) {}
-    add('Кнопки-подозреваемые', btns.slice(0, 15));
-    let msgs = [];
+  }
+  function lastAnswerRaw() {
     try {
       const chats = JSON.parse(W.localStorage.getItem('chattest_chats') || '[]');
       const last = Array.isArray(chats) ? chats.slice().sort((a, b) => new Date(b.updatedAt) - new Date(a.updatedAt))[0] : null;
-      msgs = ((last && last.messages) || []).slice(-4).map((m) => ({
-        role: m.role, error: !!m.error, len: (m.content || '').length, head: String(m.content || '').slice(0, 500)
-      }));
-    } catch (e) { msgs = [{error: String(e)}]; }
-    add('Последние сообщения (storage)', msgs);
-    add('Агент / машина', Object.assign({}, stats, {
-      lastAnswerLen: W.__oxalphaAgent.lastAnswer.length,
-      lastResult: W.__oxalphaAgent.lastResult ? String(W.__oxalphaAgent.lastResult.summary || '').slice(0, 500) : null,
-      machine: W.OxMachine ? W.OxMachine.status() : null
-    }));
-    return out.join('\n\n');
+      const msgs = (last && Array.isArray(last.messages)) ? last.messages : [];
+      for (let i = msgs.length - 1; i >= 0; i--) {
+        if (msgs[i] && msgs[i].role === 'assistant' && typeof msgs[i].content === 'string' && msgs[i].content) return msgs[i].content;
+      }
+    } catch (e) { log('chattest_chats: ' + e); }
+    return '';
   }
-  W.__oxalphaAgent.collectDiag = collectDiag;
-
-  // ---- 5. Compact icon-only UI: tooltips, drag, dock near composer ----
-  const CSS = `
-    .h{position:fixed;right:16px;bottom:92px;z-index:2147483000;background:#14171f;color:#e8ecf4;
-       border:1px solid #3b4255;border-radius:8px;box-shadow:0 6px 24px #0008;font:13px/1.4 ui-monospace,Consolas,monospace;
-       display:flex;align-items:center;gap:4px;padding:4px}
-    .h .grip{cursor:move;padding:2px 6px;color:#8fa3c8;user-select:none}
-    .h button,.b button{background:transparent;color:#e8ecf4;border:1px solid transparent;border-radius:5px;
-       width:26px;height:26px;cursor:pointer;font:14px/1 sans-serif;display:inline-flex;align-items:center;justify-content:center}
-    .h button:hover,.b button:hover{background:#2b3550;border-color:#4a5a80}
-    .h button.on{color:#7ee787}
-    .h .st{color:#8fa3c8;padding:0 6px;max-width:190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-    .b{position:fixed;right:16px;bottom:132px;z-index:2147483000;width:min(420px,90vw);background:#14171f;color:#e8ecf4;
-       border:1px solid #3b4255;border-radius:10px;box-shadow:0 8px 30px #0008;font:12px/1.5 ui-monospace,Consolas,monospace}
-    .b .bh{display:flex;justify-content:space-between;align-items:center;padding:6px 8px;cursor:move;color:#8fa3c8;border-bottom:1px solid #2b3242;user-select:none}
-    .b pre{white-space:pre-wrap;max-height:40vh;overflow:auto;margin:0;padding:8px}
-    .b .bf{display:flex;gap:4px;justify-content:flex-end;padding:0 8px 8px}
-    .b.min pre,.b.min .bf{display:none}
-  `;
-  function rootOf(id) {
-    let host = document.getElementById(id);
-    if (!host) {
-      host = document.createElement('div');
-      host.id = id;
-      document.body.appendChild(host);
-      const sr = host.attachShadow({mode: 'open'});
-      sr.innerHTML = '<style>' + CSS + '</style><div></div>';
+  async function tlStep(text, how) {
+    if (loop.busy) return;
+    loop.busy = true;
+    sLog('reply', {how, text});
+    try {
+      let doc = extractDoc(text), source = 'localStorage';
+      if (!doc) { doc = docFromDOM(); source = 'экран'; }
+      if (!doc) {
+        if (tlIsDone(text)) {
+          loop.steps = 0; sStatus('DONE: модель закончила, итог в чате'); loop.on = false;
+          return;
+        }
+        if (tlLooksFinal(text)) { sStatus('похоже на итог без DONE: «закончить» или «напомнить формат»?'); return; }
+        const why = whyNoDoc(text);
+        loop.reminds = (loop.reminds || 0) + 1;
+        if (loop.send && loop.reminds <= 2 && paste(TL_REMIND, true)) {
+          sLog('sent', {what: 'напоминание формата', text: TL_REMIND});
+          sStatus(`нет документа ТВП (${why}) — напоминание ${loop.reminds}/2`);
+          return;
+        }
+        loop.steps = 0; sStatus(`нет документа ТВП (${why}) — жду тебя`);
+        return;
+      }
+      loop.reminds = 0;
+      loop.lastDoc = doc;
+      sStatus(`шаг ${loop.steps + 1}: документ из ${source}, ${doc.length} симв., прогон…`);
+      const M = W.OxMachine;
+      if (!M) { sStatus('OxMachine не найден: установи ox-machine-lib.user.js'); return; }
+      const r = await M.runTvp(doc);
+      stats.tvpRuns++;
+      if (!r.ok) { sStatus('прогон не удался: ' + r.error); return; }
+      W.__oxalphaAgent.lastResult = r.result || null;
+      const rep = fullReport(r.result, source, doc);
+      loop.lastReport = rep;
+      loop.steps++;
+      const total = (r.result.summary.match(/total: [^\n]*/) || [''])[0];
+      sLog('run', {doc, report: rep, total, sent: false});
+      console.log('[oxalpha-agent] ОТЧЁТ МАШИНЫ\n' + rep);
+      if (loop.send) {
+        // только ручной/явно разрешённый режим; по умолчанию выключен из-за капчи
+        if (captchaVisible()) { sStatus('капча на экране: отчёт в консоли, в чат не отправлен'); return; }
+        setTimeout(() => { if (paste(rep, true)) sStatus(`шаг ${loop.steps}: ${total}, отправлено`); }, 3000);
+      } else {
+        sStatus(`шаг ${loop.steps}: ${total} · отчёт в консоли (__oxalphaAgent.lastReport), в чат не отправлен`);
+      }
+      if (loop.steps >= 15) { loop.on = false; sStatus('15 шагов подряд: результат в консоли, «дальше» отправит'); }
+    } catch (e) { sStatus('💥 ' + (e.message || e)); }
+    finally { loop.busy = false; }
+  }
+  const TL_MAX_CONT = 3;
+  async function tlReply(text, how) {
+    const trunc = tlTruncated(text);
+    if (trunc) {
+      loop.cont = loop.cont || {parts: [], hows: []};
+      loop.cont.parts.push(text); loop.cont.hows.push(how);
+      const n = loop.cont.parts.length;
+      sLog('reply', {how: `${how}, оборван по длине (${trunc}), часть ${n}`, text});
+      if (n > TL_MAX_CONT) { loop.cont = null; sStatus(`ответ оборван по длине ${n} раз подряд — стоп (${trunc})`); loop.on = false; return; }
+      const btn = contBtn();
+      let via;
+      loop.truncEl = lastOfSel('.msg-assistant');
+      if (btn && !tlClicked.has(btn)) { tlClicked.add(btn); btn.click(); via = 'нажал «Продолжить»'; }
+      else if (paste('continue', true)) via = 'отправил «continue»';
+      else { loop.cont = null; sStatus('ответ оборван по длине, продолжить нечем'); loop.on = false; return; }
+      sLog('note', {text: `обрыв по длине (${trunc}) → продолжение ${n}: ${via}`});
+      sStatus(`ответ оборван по длине → продолжение ${n}/${TL_MAX_CONT}: ${via}, жду`);
+      return;
     }
-    return host.shadowRoot;
-  }
-  function draggable(el, handle, key) {
-    let sx = 0, sy = 0, x = 0, y = 0;
-    const p = CFG.pos[key];
-    if (p) { el.style.left = p[0] + 'px'; el.style.top = p[1] + 'px'; el.style.right = 'auto'; el.style.bottom = 'auto'; }
-    handle.addEventListener('pointerdown', (e) => {
-      if (e.target.closest('button')) return;
-      const r = el.getBoundingClientRect();
-      sx = e.clientX; sy = e.clientY; x = r.left; y = r.top;
-      el.style.left = x + 'px'; el.style.top = y + 'px'; el.style.right = 'auto'; el.style.bottom = 'auto';
-      handle.setPointerCapture(e.pointerId);
-      const move = (ev) => {
-        x = Math.max(0, Math.min(innerWidth - 60, x + ev.clientX - sx));
-        y = Math.max(0, Math.min(innerHeight - 30, y + ev.clientY - sy));
-        sx = ev.clientX; sy = ev.clientY;
-        el.style.left = x + 'px'; el.style.top = y + 'px';
-      };
-      const up = () => {
-        handle.removeEventListener('pointermove', move);
-        handle.removeEventListener('pointerup', up);
-        CFG.pos[key] = [Math.round(x), Math.round(y)]; saveCfg();
-      };
-      handle.addEventListener('pointermove', move);
-      handle.addEventListener('pointerup', up);
-    });
-  }
-  let toastTimer = null;
-  function toast(text) {
-    const st = rootOf('oxagent-tools').querySelector('.st');
-    if (!st) return;
-    st.textContent = text;
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => { st.textContent = ''; }, 4000);
-  }
-  function toolbar() {
-    const sr = rootOf('oxagent-tools');
-    if (sr.querySelector('.h')) return sr;
-    sr.querySelector('div').innerHTML =
-      '<div class="h"><span class="grip" title="Перетащить панель">⋮⋮</span>' +
-      '<button data-prompt title="Вставить стартовый промпт: цель из поля ввода (пусто → исследуй окружение и дай отчёт)">▶</button>' +
-      '<button data-copy title="Копировать последний ответ">⎘</button>' +
-      '<button data-diag title="Собрать сведения о странице (капча / Продолжить / ошибки) в буфер">ⓘ</button>' +
-      '<button data-box title="Показать / скрыть панель результата">▤</button>' +
-      '<span class="st"></span></div>';
-    const root = sr.querySelector('.h');
-    draggable(root, root, 'tools');
-    sr.querySelector('[data-prompt]').onclick = insertStartPrompt;
-    sr.querySelector('[data-copy]').onclick = () => {
-      if (!W.__oxalphaAgent.lastAnswer) return toast('нет ответа');
-      navigator.clipboard.writeText(W.__oxalphaAgent.lastAnswer);
-      toast('ответ скопирован');
-    };
-    sr.querySelector('[data-diag]').onclick = () => {
-      const d = collectDiag();
-      W.__oxalphaAgent.lastDiag = d;
-      navigator.clipboard.writeText(d).then(
-        () => toast('сведения в буфере, ' + d.length + ' симв.'),
-        () => toast('буфер недоступен: __oxalphaAgent.lastDiag')
-      );
-    };
-    sr.querySelector('[data-box]').onclick = () => resultBox(true);
-    return sr;
-  }
-  function resultBox(forceOpen) {
-    const sr = rootOf('oxagent-result');
-    let b = sr.querySelector('.b');
-    if (!b) {
-      sr.querySelector('div').innerHTML =
-        '<div class="b"><div class="bh"><span>OxMachine / график</span><span>' +
-        '<button data-min title="Свернуть / развернуть">▤</button>' +
-        '<button data-x title="Закрыть панель">✕</button></span></div>' +
-        '<pre></pre><div class="bf">' +
-        '<button data-copy title="Копировать сводку">⎘</button>' +
-        '<button data-paste title="Вставить сводку в поле ввода">⌨</button>' +
-        '<button data-send title="Вставить и отправить в чат">↗</button>' +
-        '</div></div>';
-      b = sr.querySelector('.b');
-      draggable(b, b.querySelector('.bh'), 'result');
-      const text = () => b.querySelector('pre').textContent;
-      b.querySelector('[data-min]').onclick = () => { b.classList.toggle('min'); CFG.boxOpen = !b.classList.contains('min'); saveCfg(); };
-      b.querySelector('[data-x]').onclick = () => { b.style.display = 'none'; CFG.boxOpen = false; saveCfg(); };
-      b.querySelector('[data-copy]').onclick = () => { navigator.clipboard.writeText(text()); toast('сводка скопирована'); };
-      b.querySelector('[data-paste]').onclick = () => { pasteIntoComposer(text(), false); toast('вставлено в поле ввода'); };
-      b.querySelector('[data-send]').onclick = () => { pasteIntoComposer(text(), true); toast('отправлено в чат'); };
+    if (loop.cont) {
+      const parts = loop.cont.parts.concat([text]), hows = loop.cont.hows.concat([how]);
+      loop.cont = null;
+      sLog('note', {text: `склеил ответ из ${parts.length} частей (${hows.join(' + ')})`});
+      return tlStep(tlGlue(parts), hows.join(' + ') + ', склеено');
     }
-    if (forceOpen === true) CFG.boxOpen = true;
-    b.style.display = CFG.boxOpen ? '' : 'none';
-    if (CFG.boxOpen) b.classList.remove('min');
-    return b;
+    return tlStep(text, how);
   }
-
-  // Протокол: слот сохраняет значение в prep__<таблица>__<N> только внутри этого прогона.
-  // Модель значения не видит сама — мост обязан вернуть их отчётом (как fullReport в 0.4.x).
-  function reportOf(r) {
-    const res = r && r.result;
-    if (!res) return 'ошибка машины: ' + ((r && r.error) || 'нет результата');
-    const slots = (res.results || []).map((x) => {
-      const [t, n, slot, shown, ok, why] = x;
-      return `${ok ? '✓' : '✗'} [${t}] ${n}: ${slot}  →  ${shown}${why && why !== shown ? '  (' + why + ')' : ''}`;
-    }).join('\n');
-    return (res.summary || 'готово') + (slots ? '\n' + slots : '') + (res.journal ? '\njournal = ' + res.journal : '');
-  }
-
-  async function onAnswer(text) {
+  function onAnswer(text) {
     stats.answers++;
     W.__oxalphaAgent.lastAnswer = text;
     const bad = (text.match(/\uFFFD/g) || []).length;
-    const doc = extractDoc(text);
-    log(`ответ: ${text.length} симв., битых ${bad}${doc ? ', ТВП-документ ' + doc.length + ' симв.' : ', инструкций машине нет'}`);
-    if (!doc) return;
-    if (captchaVisible()) { log('капча на экране: прогон пропущен'); toast('капча: прогон пропущен'); return; }
-    const M = W.OxMachine;
-    if (!M) { log('OxMachine не найден: установи ox-machine-lib.user.js'); return; }
-    stats.tvpRuns++;
-    try {
-      const r = await M.runTvp(doc);
-      W.__oxalphaAgent.lastResult = r.result || null;
-      const out = reportOf(r);
-      if (AUTO_SEND && CFG.autoSend && pasteIntoComposer(out, true)) {
-        log('результат вставлен и отправлен в чат');
-        toast('результат отправлен в чат');
-      } else {
-        const b = resultBox(true);
-        b.querySelector('pre').textContent = out;
-        saveCfg();
-        toast('результат в панели (автоотправка выкл)');
-      }
-    } catch (e) {
-      const b = resultBox(true);
-      b.querySelector('pre').textContent = 'ошибка машины: ' + (e.message || e);
-      toast('ошибка машины');
-    }
+    log(`ответ: ${text.length} симв., битых ${bad}`);
+    if (captchaVisible()) { sStatus('капча на экране: ответ не прогнан'); return; }
+    return tlReply(text, 'localStorage');
   }
 
-  // Инициализируем курсор текущим состоянием хранилища: история при F5 не переигрывается,
-  // срабатывают только новые ответы, появившиеся после загрузки страницы.
   let seen = W.localStorage.getItem('chattest_chats') || '';
   function tick() {
     try {
       const raw = W.localStorage.getItem('chattest_chats') || '';
       if (raw !== seen) {
         seen = raw;
-        const chats = JSON.parse(raw);
-        const last = Array.isArray(chats) ? chats.slice().sort((a, b) => new Date(b.updatedAt) - new Date(a.updatedAt))[0] : null;
-        const msgs = last && Array.isArray(last.messages) ? last.messages : [];
-        for (let i = msgs.length - 1; i >= 0; i--) {
-          if (msgs[i] && msgs[i].role === 'assistant' && typeof msgs[i].content === 'string' && msgs[i].content) {
-            onAnswer(msgs[i].content);
-            break;
-          }
-        }
+        const text = lastAnswerRaw();
+        if (text) onAnswer(text);
       }
-    } catch (e) { log('chattest_chats: ' + e); }
+    } catch (e) { log('tick: ' + e); }
     W.setTimeout(tick, 400);
   }
-  W.__oxalphaAgent.runNow = () => onAnswer(W.__oxalphaAgent.lastAnswer);
-  W.__oxalphaAgent.insertStartPrompt = insertStartPrompt;
-  const mark = () => { try { document.documentElement.setAttribute('data-oxagent', '1'); } catch (_) {} };
+
+  // ---- 7. Diagnostics + console API ----
+  function collectDiag() {
+    const out = [];
+    const add = (k, v) => out.push(`### ${k}\n${typeof v === 'string' ? v : JSON.stringify(v, null, 2)}`);
+    add('Мета', {url: location.href, title: document.title, at: new Date().toISOString(), captcha: captchaVisible()});
+    const overlays = [];
+    qsa('[role="dialog"], [role="alertdialog"], .modal, .ox-verify-modal, .ox-continue-bar, .msg-error, .cf-turnstile, iframe[src*="challenges.cloudflare.com"]').forEach((e) => {
+      const r = e.getBoundingClientRect();
+      if (r.width || r.height) overlays.push({tag: e.tagName, cls: String(e.className || '').slice(0, 120), text: String(e.innerText || e.getAttribute('title') || '').trim().slice(0, 400), size: [Math.round(r.width), Math.round(r.height)]});
+    });
+    add('Оверлеи / капча / ошибки', overlays.slice(0, 12));
+    const btns = [];
+    qsa('button, a[role="button"], [data-tip]').forEach((e) => {
+      const t = label(e);
+      if (/продолжить|continue|проверить|verify|капча|ошибк|retry|повтор|лимит/i.test(t)) btns.push({text: t.slice(0, 120), cls: String(e.className || '').slice(0, 100), disabled: !!e.disabled});
+    });
+    add('Кнопки-подозреваемые', btns.slice(0, 15));
+    const chats = (() => { try { return JSON.parse(W.localStorage.getItem('chattest_chats') || '[]'); } catch (_) { return []; } })();
+    const last = Array.isArray(chats) ? chats.slice().sort((a, b) => new Date(b.updatedAt) - new Date(a.updatedAt))[0] : null;
+    add('Последние сообщения (storage)', ((last && last.messages) || []).slice(-4).map((m) => ({role: m.role, error: !!m.error, len: (m.content || '').length, head: String(m.content || '').slice(0, 500)})));
+    add('Агент / петля / машина', Object.assign({}, stats, {loop: Object.assign({}, loop, {busy: undefined}), machine: W.OxMachine ? W.OxMachine.status() : null}));
+    return out.join('\n\n');
+  }
+  const api = Object.assign(stats, {
+    loop, lastAnswer: '', lastResult: null, lastPrompt: '', lastDoc: '', lastReport: '', lastDiag: '',
+    status: () => W.OxMachine ? W.OxMachine.status() : null,
+    start, sendPrompt: start, prompt: start,
+    runNow: (immediately) => { const t = lastAnswerRaw(); return t ? onAnswer(t) : null; },
+    report: () => loop.lastReport || (W.__oxalphaAgent.lastResult ? fullReport(W.__oxalphaAgent.lastResult, 'localStorage', loop.lastDoc) : ''),
+    sendReport: (immediately) => paste(W.__oxalphaAgent.report(), immediately === true),
+    stop: () => { loop.on = false; sStatus('остановлено вручную'); },
+    collectDiag,
+    diag: () => { const d = collectDiag(); W.__oxalphaAgent.lastDiag = d; navigator.clipboard.writeText(d).catch(() => {}); console.log(d); return d; },
+    session: () => sess
+  });
+  W.__oxalphaAgent = api;
+
+  // ---- 8. Minimal icon toolbar (no floating result windows) ----
+  const CSS = '.h{position:fixed;right:16px;bottom:92px;z-index:2147483000;background:#14171f;color:#e8ecf4;border:1px solid #3b4255;border-radius:8px;box-shadow:0 6px 24px #0008;font:13px/1.4 ui-monospace,Consolas,monospace;display:flex;align-items:center;gap:4px;padding:4px}' +
+    '.h .grip{cursor:move;padding:2px 6px;color:#8fa3c8;user-select:none}' +
+    '.h button{background:transparent;color:#e8ecf4;border:1px solid transparent;border-radius:5px;width:26px;height:26px;cursor:pointer;font:14px/1 sans-serif}' +
+    '.h button:hover{background:#2b3550;border-color:#4a5a80}' +
+    '.h .st{color:#8fa3c8;padding:0 6px;max-width:210px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}';
+  let toastTimer = null;
+  function toast(t) {
+    const st = document.getElementById('oxagent-tools').shadowRoot.querySelector('.st');
+    if (!st) return;
+    st.textContent = t; clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { st.textContent = ''; }, 4000);
+  }
+  function toolbar() {
+    if (document.getElementById('oxagent-tools')) return;
+    const host = document.createElement('div'); host.id = 'oxagent-tools'; document.body.appendChild(host);
+    const sr = host.attachShadow({mode: 'open'});
+    sr.innerHTML = '<style>' + CSS + '</style><div class="h"><span class="grip" title="Перетащить">⋮⋮</span>' +
+      '<button data-start title="Вставить стартовый промпт: цель из поля ввода (пусто → исследуй окружение и дай отчёт)">▶</button>' +
+      '<button data-report title="Вставить полный отчёт машины в поле ввода (без отправки)">⌨</button>' +
+      '<button data-copy title="Скопировать последний ответ">⎘</button>' +
+      '<button data-diag title="Собрать сведения о странице (капча / Продолжить / ошибки) в буфер">ⓘ</button>' +
+      '<span class="st"></span></div>';
+    const h = sr.querySelector('.h');
+    if (CFG.pos) { h.style.left = CFG.pos[0] + 'px'; h.style.top = CFG.pos[1] + 'px'; h.style.right = 'auto'; h.style.bottom = 'auto'; }
+    h.addEventListener('pointerdown', (e) => {
+      if (e.target.closest('button')) return;
+      const r = h.getBoundingClientRect(); let sx = e.clientX, sy = e.clientY, x = r.left, y = r.top;
+      h.style.left = x + 'px'; h.style.top = y + 'px'; h.style.right = 'auto'; h.style.bottom = 'auto';
+      h.setPointerCapture(e.pointerId);
+      const move = (ev) => { x += ev.clientX - sx; y += ev.clientY - sy; sx = ev.clientX; sy = ev.clientY; h.style.left = Math.max(0, x) + 'px'; h.style.top = Math.max(0, y) + 'px'; };
+      const up = () => { h.removeEventListener('pointermove', move); h.removeEventListener('pointerup', up); CFG.pos = [Math.round(x), Math.round(y)]; saveCfg(); };
+      h.addEventListener('pointermove', move); h.addEventListener('pointerup', up);
+    });
+    sr.querySelector('[data-start]').onclick = () => start().then((r) => toast('промпт вставлен · ' + r.goal.slice(0, 35)));
+    sr.querySelector('[data-report]').onclick = () => { if (!api.report()) return toast('нет отчёта'); paste(api.report(), false); toast('отчёт в поле ввода'); };
+    sr.querySelector('[data-copy]').onclick = () => { if (!api.lastAnswer) return toast('нет ответа'); navigator.clipboard.writeText(api.lastAnswer); toast('ответ скопирован'); };
+    sr.querySelector('[data-diag]').onclick = () => api.diag();
+  }
+  const mark = () => { try { document.documentElement.setAttribute('data-oxagent', '2'); } catch (_) {} };
   if (document.documentElement) mark(); else document.addEventListener('DOMContentLoaded', mark, {once: true});
-  const ui = () => { try { toolbar(); if (W.__oxalphaAgent.lastResult) resultBox(); } catch (e) { log('UI: ' + e); } };
+  const ui = () => { try { toolbar(); } catch (e) { log('UI: ' + e); } };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', ui, {once: true}); else ui();
-  log('installed v1.2 (UTF-8 fix + Copy/localStorage → OxMachine, auto-send OFF, captcha guard)');
+  log('installed v2.0 (TVP harness, no floating windows, auto-send=' + loop.send + ')');
   tick();
 })();
