@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         oxalpha.com — UTF-8 fix + TVP harness
 // @namespace    oxalpha
-// @version      2.6
+// @version      2.7
 // @description  Port of TamperOS 0.4.7 TVP harness with inline status bar above composer, no floating windows or fetch capture: UTF-8/SSE fix, localStorage answer source, Pyodide machine via OxMachine, fullReport, Continue stitching, DONE/Итог, session log, console commands.
 // @match        *://oxalpha.com/*
 // @run-at       document-start
@@ -17,7 +17,7 @@
   const W = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
   const log = (m) => console.log('[oxalpha-agent]', m);
   const stats = {responses: 0, chunksIn: 0, chunksOut: 0, replacementChars: 0, answers: 0, tvpRuns: 0, debounced: 0};
-  const loop = {on: false, busy: false, goal: '', send: false, steps: 0, reminds: 0, cont: null, seen: '', status: 'не запущена', lastPrompt: '', lastDoc: '', lastReport: ''};
+  const loop = {on: false, busy: false, goal: '', send: false, steps: 0, reminds: 0, cont: null, seen: '', status: 'не запущена', lastPrompt: '', lastDoc: '', lastReport: '', awaiting: false};
   let sess = null;
 
   // ---- 1. Root-cause UTF-8 / SSE fix for /api/chat (unchanged, proven) ----
@@ -213,6 +213,8 @@
     W.__oxalphaAgent.lastPrompt = prompt;
     loop.on = true; loop.status = immediately === true ? 'стартовый промпт отправлен' : 'стартовый промпт в поле ввода';
     loop.steps = 0; loop.reminds = 0; loop.cont = null;
+    loop.lastReport = ''; loop.awaiting = immediately === true;
+    if (W.__oxalphaAgent) W.__oxalphaAgent.lastResult = null;
     sNew(goal); sLog('sent', {what: 'стартовый промпт', text: prompt});
     const ok = paste(prompt, immediately === true);
     log(`start: цель «${goal}», ${prompt.length} симв., immediately=${immediately === true}, вставка=${ok}`);
@@ -304,7 +306,7 @@
       if (!r.ok) { sStatus('прогон не удался: ' + r.error); return; }
       W.__oxalphaAgent.lastResult = r.result || null;
       const rep = fullReport(r.result, source, doc);
-      loop.lastReport = rep;
+      loop.lastReport = rep; loop.awaiting = false;
       loop.steps++;
       const total = (r.result.summary.match(/total: [^\n]*/) || [''])[0];
       sLog('run', {doc, report: rep, total, sent: false});
@@ -429,7 +431,9 @@
       if (loop.busy || (st && /считает|загрузка|перезапуск/i.test(st.state || ''))) return idle('жду машину: отчёт не отправлен');
       const rep = api.report();
       if (!rep) return idle('машина пустая: отчёта ещё нет');
-      return paste(rep, immediately === true) ? 'отчёт ' + (immediately === true ? 'отправлен' : 'в поле ввода') : 'поле ввода не найдено';
+      const ok = paste(rep, immediately === true);
+      if (ok && immediately === true) { loop.lastReport = ''; api.lastResult = null; loop.awaiting = true; paintBar(); }
+      return ok ? 'отчёт ' + (immediately === true ? 'отправлен' : 'в поле ввода') : 'поле ввода не найдено';
     },
     stop: () => { loop.on = false; sStatus('остановлено вручную'); },
     collectDiag,
@@ -494,6 +498,7 @@
     if (/ошибка/i.test(s)) return 'ошибка';
     if (loop.busy || /считает/i.test(s)) return 'вычисляет';
     if (/загрузка|перезапуск/i.test(s)) return 'загрузка…';
+    if (loop.awaiting) return 'пустая';
     if (loop.lastReport || api.lastResult) return 'готов ответ';
     return 'ждёт';
   }
@@ -548,6 +553,6 @@
   const ui = () => { try { attachBar(); } catch (e) { log('UI: ' + e); } };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', ui, {once: true}); else ui();
   if (W.OxMachine && W.OxMachine.onStatus) W.OxMachine.onStatus(paintBar);
-  log('installed v2.6 (inline status bar above composer, no floating windows, auto-send=' + loop.send + ')');
+  log('installed v2.7 (inline status bar above composer, no floating windows, auto-send=' + loop.send + ')');
   tick();
 })();
