@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         oxalpha.com — UTF-8 fix + TVP harness
 // @namespace    oxalpha
-// @version      2.0
+// @version      2.1
 // @description  Port of TamperOS 0.4.7 TVP harness without floating windows or fetch capture: UTF-8/SSE fix, localStorage answer source, Pyodide machine via OxMachine, fullReport, Continue stitching, DONE/Итог, session log, console commands.
 // @match        *://oxalpha.com/*
 // @run-at       document-start
@@ -450,6 +450,6 @@
   if (document.documentElement) mark(); else document.addEventListener('DOMContentLoaded', mark, {once: true});
   const ui = () => { try { toolbar(); } catch (e) { log('UI: ' + e); } };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', ui, {once: true}); else ui();
-  log('installed v2.0 (TVP harness, no floating windows, auto-send=' + loop.send + ')');
+  log('installed v2.1 (TVP harness, no floating windows, auto-send=' + loop.send + ', tl-fix)');
   tick();
 })();
