@@ -184,7 +184,7 @@
     const b = contBtn();
     if (b && !tlClicked.has(b)) return 'в ответе кнопка «Продолжить»';
     const la = lastOfSel('.msg-assistant');
-    if (LIMIT_TEXT.test(String(text).slice(-400)) || (la && la !== tl.truncEl && LIMIT_TEXT.test((la.textContent || '').slice(-400)))) return 'в конце ответа сказано про лимит длины';
+    if (LIMIT_TEXT.test(String(text).slice(-400)) || (la && la !== loop.truncEl && LIMIT_TEXT.test((la.textContent || '').slice(-400)))) return 'в конце ответа сказано про лимит длины';
     return '';
   }
 
@@ -354,7 +354,7 @@
     const bad = (text.match(/\uFFFD/g) || []).length;
     log(`ответ: ${text.length} симв., битых ${bad}`);
     if (captchaVisible()) { sStatus('капча на экране: ответ не прогнан'); return; }
-    return tlReply(text, 'localStorage');
+    return Promise.resolve(tlReply(text, 'localStorage')).catch((e) => sStatus('💥 ' + (e.message || e)));
   }
 
   let seen = W.localStorage.getItem('chattest_chats') || '';
