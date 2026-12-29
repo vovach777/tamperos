@@ -155,6 +155,53 @@
     return false;
   };
 
+  // ---- 4b. Diagnostic snapshot: captcha / Continue / errors / state ----
+  function collectDiag() {
+    const out = [];
+    const add = (k, v) => out.push(`### ${k}\n${typeof v === 'string' ? v : JSON.stringify(v, null, 2)}`);
+    add('Мета', {url: location.href, title: document.title, at: new Date().toISOString(), captcha: captchaVisible()});
+    const overlays = [];
+    try {
+      document.querySelectorAll('[role="dialog"], [role="alertdialog"], .modal, .ox-verify-modal, .ox-continue-bar, .msg-error, .cf-turnstile, iframe[src*="challenges.cloudflare.com"]').forEach((e) => {
+        const r = e.getBoundingClientRect();
+        if (r.width === 0 && r.height === 0) return;
+        overlays.push({
+          tag: e.tagName, cls: String(e.className || '').slice(0, 120), id: e.id || '',
+          text: String(e.innerText || e.getAttribute('title') || '').trim().slice(0, 400),
+          size: [Math.round(r.width), Math.round(r.height)],
+          style: String(e.getAttribute('style') || '').slice(0, 120)
+        });
+      });
+    } catch (e) { overlays.push({error: String(e)}); }
+    add('Оверлеи / капча / ошибки', overlays.slice(0, 12));
+    const btns = [];
+    try {
+      document.querySelectorAll('button, a[role="button"], [data-tip]').forEach((e) => {
+        const t = String((e.getAttribute('aria-label') || '') + ' ' + (e.getAttribute('title') || '') + ' ' + (e.textContent || '')).trim();
+        if (/продолжить|continue|проверить|verify|капча|ошибк|retry|повтор|лимит|conflict/i.test(t)) {
+          btns.push({text: t.slice(0, 120), cls: String(e.className || '').slice(0, 100), disabled: !!e.disabled});
+        }
+      });
+    } catch (e) {}
+    add('Кнопки-подозреваемые', btns.slice(0, 15));
+    let msgs = [];
+    try {
+      const chats = JSON.parse(W.localStorage.getItem('chattest_chats') || '[]');
+      const last = Array.isArray(chats) ? chats.slice().sort((a, b) => new Date(b.updatedAt) - new Date(a.updatedAt))[0] : null;
+      msgs = ((last && last.messages) || []).slice(-4).map((m) => ({
+        role: m.role, error: !!m.error, len: (m.content || '').length, head: String(m.content || '').slice(0, 500)
+      }));
+    } catch (e) { msgs = [{error: String(e)}]; }
+    add('Последние сообщения (storage)', msgs);
+    add('Агент / машина', Object.assign({}, stats, {
+      lastAnswerLen: W.__oxalphaAgent.lastAnswer.length,
+      lastResult: W.__oxalphaAgent.lastResult ? String(W.__oxalphaAgent.lastResult.summary || '').slice(0, 500) : null,
+      machine: W.OxMachine ? W.OxMachine.status() : null
+    }));
+    return out.join('\n\n');
+  }
+  W.__oxalphaAgent.collectDiag = collectDiag;
+
   // ---- 5. Compact icon-only UI: tooltips, drag, dock near composer ----
   const CSS = `
     .h{position:fixed;right:16px;bottom:92px;z-index:2147483000;background:#14171f;color:#e8ecf4;
@@ -224,6 +271,7 @@
       '<div class="h"><span class="grip" title="Перетащить панель">⋮⋮</span>' +
       '<button data-prompt title="Вставить стартовый промпт: цель из поля ввода (пусто → исследуй окружение и дай отчёт)">▶</button>' +
       '<button data-copy title="Копировать последний ответ">⎘</button>' +
+      '<button data-diag title="Собрать сведения о странице (капча / Продолжить / ошибки) в буфер">ⓘ</button>' +
       '<button data-box title="Показать / скрыть панель результата">▤</button>' +
       '<span class="st"></span></div>';
     const root = sr.querySelector('.h');
@@ -233,6 +281,14 @@
       if (!W.__oxalphaAgent.lastAnswer) return toast('нет ответа');
       navigator.clipboard.writeText(W.__oxalphaAgent.lastAnswer);
       toast('ответ скопирован');
+    };
+    sr.querySelector('[data-diag]').onclick = () => {
+      const d = collectDiag();
+      W.__oxalphaAgent.lastDiag = d;
+      navigator.clipboard.writeText(d).then(
+        () => toast('сведения в буфере, ' + d.length + ' симв.'),
+        () => toast('буфер недоступен: __oxalphaAgent.lastDiag')
+      );
     };
     sr.querySelector('[data-box]').onclick = () => resultBox(true);
     return sr;
