@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         oxalpha.com — UTF-8 fix + TVP agent
 // @namespace    oxalpha
-// @version      1.1
+// @version      1.2
 // @description  Thin site adapter: fixes /api/chat UTF-8/SSE decoding, reads exact raw replies from localStorage (Copy button source), runs TVP docs via OxMachine and returns the report to the chat.
 // @match        *://oxalpha.com/*
 // @run-at       document-start
@@ -21,10 +21,15 @@
     status: () => W.OxMachine ? W.OxMachine.status() : null
   });
   const CFGK = 'oxagent.cfg';
-  const CFG = Object.assign({autoSend: true, boxOpen: false, pos: {}}, (() => {
+  // Автоотправка отключена наглухо: она провоцирует Turnstile, после чего машина гоняет
+  // документ поверх капчи/ошибки. Пока не сделаем детекцию капчи и задержку >=3 с.
+  const AUTO_SEND = false;
+  const CFG = Object.assign({autoSend: false, boxOpen: false, pos: {}}, (() => {
     try { return JSON.parse(W.localStorage.getItem(CFGK) || '{}') || {}; } catch (_) { return {}; }
   })());
+  CFG.autoSend = false; // переопределяем сохранённое true от прежних версий
   const saveCfg = () => { try { W.localStorage.setItem(CFGK, JSON.stringify(CFG)); } catch (_) {} };
+  saveCfg();
 
   // ---- 1. Root-cause fix: complete UTF-8 + complete SSE frames for /api/chat ----
   const origFetch = W.fetch;
@@ -141,6 +146,14 @@
     if (fs.length) return fs[fs.length - 1];
     return RAW_SLOT.test(text) ? text : null;
   }
+  // Грубая примета капчи/чека: не гоняем документ поверх проверки.
+  const captchaVisible = () => {
+    try {
+      if (document.querySelector('.cf-turnstile, iframe[src*="challenges.cloudflare.com"], [data-captcha]')) return true;
+      if (document.body && /turnstile|проверка, что вы|verify you are human/i.test(document.body.innerText.slice(-2000))) return true;
+    } catch (_) {}
+    return false;
+  };
 
   // ---- 5. Compact icon-only UI: tooltips, drag, dock near composer ----
   const CSS = `
@@ -211,7 +224,6 @@
       '<div class="h"><span class="grip" title="Перетащить панель">⋮⋮</span>' +
       '<button data-prompt title="Вставить стартовый промпт: цель из поля ввода (пусто → исследуй окружение и дай отчёт)">▶</button>' +
       '<button data-copy title="Копировать последний ответ">⎘</button>' +
-      '<button data-auto title="Автоотправка результата машины в чат" class="' + (CFG.autoSend ? 'on' : '') + '">↗</button>' +
       '<button data-box title="Показать / скрыть панель результата">▤</button>' +
       '<span class="st"></span></div>';
     const root = sr.querySelector('.h');
@@ -221,12 +233,6 @@
       if (!W.__oxalphaAgent.lastAnswer) return toast('нет ответа');
       navigator.clipboard.writeText(W.__oxalphaAgent.lastAnswer);
       toast('ответ скопирован');
-    };
-    sr.querySelector('[data-auto]').onclick = (e) => {
-      CFG.autoSend = !CFG.autoSend; saveCfg();
-      e.currentTarget.classList.toggle('on', CFG.autoSend);
-      e.currentTarget.title = 'Автоотправка результата машины в чат: ' + (CFG.autoSend ? 'ВКЛ' : 'ВЫКЛ');
-      toast('автоотправка: ' + (CFG.autoSend ? 'вкл' : 'выкл'));
     };
     sr.querySelector('[data-box]').onclick = () => resultBox(true);
     return sr;
@@ -266,6 +272,7 @@
     const doc = extractDoc(text);
     log(`ответ: ${text.length} симв., битых ${bad}${doc ? ', ТВП-документ ' + doc.length + ' симв.' : ', инструкций машине нет'}`);
     if (!doc) return;
+    if (captchaVisible()) { log('капча на экране: прогон пропущен'); toast('капча: прогон пропущен'); return; }
     const M = W.OxMachine;
     if (!M) { log('OxMachine не найден: установи ox-machine-lib.user.js'); return; }
     stats.tvpRuns++;
@@ -273,14 +280,14 @@
       const r = await M.runTvp(doc);
       W.__oxalphaAgent.lastResult = r.result || null;
       const out = r.ok ? (r.result && r.result.summary) || 'готово' : 'ошибка машины: ' + r.error;
-      if (CFG.autoSend && pasteIntoComposer(out, true)) {
+      if (AUTO_SEND && CFG.autoSend && pasteIntoComposer(out, true)) {
         log('результат вставлен и отправлен в чат');
         toast('результат отправлен в чат');
       } else {
         const b = resultBox(true);
         b.querySelector('pre').textContent = out;
         saveCfg();
-        toast('результат в панели');
+        toast('результат в панели (автоотправка выкл)');
       }
     } catch (e) {
       const b = resultBox(true);
@@ -316,6 +323,6 @@
   if (document.documentElement) mark(); else document.addEventListener('DOMContentLoaded', mark, {once: true});
   const ui = () => { try { toolbar(); if (W.__oxalphaAgent.lastResult) resultBox(); } catch (e) { log('UI: ' + e); } };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', ui, {once: true}); else ui();
-  log('installed v1.1 (UTF-8 fix + Copy/localStorage → OxMachine, auto-send=' + CFG.autoSend + ')');
+  log('installed v1.2 (UTF-8 fix + Copy/localStorage → OxMachine, auto-send OFF, captcha guard)');
   tick();
 })();
