@@ -289,7 +289,9 @@
     }
   }
 
-  let seen = '';
+  // Инициализируем курсор текущим состоянием хранилища: история при F5 не переигрывается,
+  // срабатывают только новые ответы, появившиеся после загрузки страницы.
+  let seen = W.localStorage.getItem('chattest_chats') || '';
   function tick() {
     try {
       const raw = W.localStorage.getItem('chattest_chats') || '';
