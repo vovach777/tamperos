@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         oxalpha.com — UTF-8 fix + TVP harness
 // @namespace    oxalpha
-// @version      2.5
-// @description  Port of TamperOS 0.4.7 TVP harness without floating windows or fetch capture: UTF-8/SSE fix, localStorage answer source, Pyodide machine via OxMachine, fullReport, Continue stitching, DONE/Итог, session log, console commands.
+// @version      2.6
+// @description  Port of TamperOS 0.4.7 TVP harness with inline status bar above composer, no floating windows or fetch capture: UTF-8/SSE fix, localStorage answer source, Pyodide machine via OxMachine, fullReport, Continue stitching, DONE/Итог, session log, console commands.
 // @match        *://oxalpha.com/*
 // @run-at       document-start
 // @grant        unsafeWindow
@@ -17,11 +17,6 @@
   const W = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
   const log = (m) => console.log('[oxalpha-agent]', m);
   const stats = {responses: 0, chunksIn: 0, chunksOut: 0, replacementChars: 0, answers: 0, tvpRuns: 0, debounced: 0};
-  const CFGK = 'oxagent.cfg';
-  const CFG = Object.assign({pos: null}, (() => {
-    try { return JSON.parse(W.localStorage.getItem(CFGK) || '{}') || {}; } catch (_) { return {}; }
-  })());
-  const saveCfg = () => { try { W.localStorage.setItem(CFGK, JSON.stringify(CFG)); } catch (_) {} };
   const loop = {on: false, busy: false, goal: '', send: false, steps: 0, reminds: 0, cont: null, seen: '', status: 'не запущена', lastPrompt: '', lastDoc: '', lastReport: ''};
   let sess = null;
 
@@ -254,7 +249,7 @@
     sess.updated = new Date().toISOString(); sess.steps = loop.steps;
     sPut(sess);
   }
-  function sStatus(st) { loop.status = st; if (sess) { sess.status = st; sLog('note', {text: st}); } log('статус: ' + st); }
+  function sStatus(st) { loop.status = st; if (sess) { sess.status = st; sLog('note', {text: st}); } log('статус: ' + st); paintBar(); }
 
   // ---- 6. Answer pipeline ----
   function captchaVisible(deep) {
@@ -367,6 +362,7 @@
   // последнего ответа + 600 мс тишины: один ответ = один прогон, без шторма машин во время потока.
   function tick() {
     try {
+      attachBar();
       const raw = W.localStorage.getItem('chattest_chats') || '';
       if (raw !== seen) {
         seen = raw;
@@ -442,6 +438,20 @@
     copyReport: () => toClipboard(api.report()).then((ok) => { console.log('[oxalpha-agent] отчёт в буфере:', ok); return ok; }),
     copyLogs: (all) => api.logs(all).then((t) => toClipboard(t).then((ok) => { console.log('[oxalpha-agent] лог в буфере:', ok, t.length + ' симв.'); return ok; })),
     copyDiag: () => { const d = collectDiag(); W.__oxalphaAgent.lastDiag = d; return toClipboard(d).then((ok) => { console.log('[oxalpha-agent] диагностика в буфере:', ok); return ok; }); },
+    copyAllAnswers: () => {
+      const chats = (() => { try { return JSON.parse(W.localStorage.getItem('chattest_chats') || '[]'); } catch (_) { return []; } })();
+      const out = (Array.isArray(chats) ? chats : []).map((c, ci) =>
+        ((c && c.messages) || []).map((m, mi) => m && m.role === 'assistant' && m.content
+          ? `### чат ${ci + 1}: ${c.title || c.name || c.id || '?'} · сообщение ${mi + 1}\n${m.content}` : ''
+        ).filter(Boolean).join('\n\n')
+      ).filter(Boolean).join('\n\n---\n\n');
+      return toClipboard(out).then((ok) => { console.log('[oxalpha-agent] все ответы в буфере:', ok, out.length + ' симв.'); return ok; });
+    },
+    copyDOM: () => {
+      const d = collectDiag() + '\n\n### DOM\n' + document.documentElement.outerHTML.slice(0, 2000000);
+      W.__oxalphaAgent.lastDiag = d;
+      return toClipboard(d).then((ok) => { console.log('[oxalpha-agent] DOM в буфере:', ok, d.length + ' симв.'); return ok; });
+    },
     // Лог машины из IndexedDB tamperos/sessions: по умолчанию текущая сессия, all=true — все.
     logs: (all) => new Promise((resolve) => {
       try {
@@ -464,51 +474,80 @@
   });
   W.__oxalphaAgent = api;
 
-  // ---- 8. Minimal icon toolbar (no floating result windows) ----
-  const CSS = '.h{position:fixed;right:16px;bottom:92px;z-index:2147483000;background:#14171f;color:#e8ecf4;border:1px solid #3b4255;border-radius:8px;box-shadow:0 6px 24px #0008;font:13px/1.4 ui-monospace,Consolas,monospace;display:flex;align-items:center;gap:4px;padding:4px}' +
-    '.h .grip{cursor:move;padding:2px 6px;color:#8fa3c8;user-select:none}' +
-    '.h button{background:transparent;color:#e8ecf4;border:1px solid transparent;border-radius:5px;width:26px;height:26px;cursor:pointer;font:14px/1 sans-serif}' +
-    '.h button:hover{background:#2b3550;border-color:#4a5a80}' +
-    '.h .st{color:#8fa3c8;padding:0 6px;max-width:210px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}';
-  let toastTimer = null;
-  function toast(t) {
-    const st = document.getElementById('oxagent-tools').shadowRoot.querySelector('.st');
-    if (!st) return;
-    st.textContent = t; clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => { st.textContent = ''; }, 4000);
+  // ---- 8. Inline status + action bar docked above the composer (no floating/popup UI) ----
+  const BAR_CSS =
+    '#oxa-bar{display:flex;flex-wrap:wrap;align-items:center;gap:4px;margin:0 0 6px;padding:4px 6px;' +
+    'border:1px solid #3b4255;border-radius:8px;background:#14171f;color:#e8ecf4;' +
+    'font:12px/1.4 ui-monospace,Consolas,monospace;opacity:.92}' +
+    '#oxa-bar[data-state="вычисляет"]{border-color:#c98b32}' +
+    '#oxa-bar[data-state="готов ответ"]{border-color:#3b9c6b}' +
+    '#oxa-bar[data-state="ошибка"],#oxa-bar[data-state="капча"]{border-color:#c44}' +
+    '#oxa-bar .st{flex:1 1 130px;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#8fa3c8}' +
+    '#oxa-bar .sep{width:1px;height:14px;background:#3b4255;margin:0 2px}' +
+    '#oxa-bar button{background:transparent;color:#e8ecf4;border:1px solid transparent;border-radius:5px;' +
+    'min-width:24px;height:24px;padding:0 5px;cursor:pointer;font:12px/1 sans-serif}' +
+    '#oxa-bar button:hover{background:#2b3550;border-color:#4a5a80}';
+  let noteTimer = 0;
+  function stateText() {
+    const st = W.OxMachine && W.OxMachine.status(), s = (st && st.state) || '';
+    if (captchaVisible()) return 'капча';
+    if (/ошибка/i.test(s)) return 'ошибка';
+    if (loop.busy || /считает/i.test(s)) return 'вычисляет';
+    if (/загрузка|перезапуск/i.test(s)) return 'загрузка…';
+    if (loop.lastReport || api.lastResult) return 'готов ответ';
+    return 'ждёт';
   }
-  function toolbar() {
-    if (document.getElementById('oxagent-tools')) return;
-    const host = document.createElement('div'); host.id = 'oxagent-tools'; document.body.appendChild(host);
-    const sr = host.attachShadow({mode: 'open'});
-    sr.innerHTML = '<style>' + CSS + '</style><div class="h"><span class="grip" title="Перетащить">⋮⋮</span>' +
-      '<button data-start title="Вставить стартовый промпт: цель из поля ввода (пусто → исследуй окружение и дай отчёт)">▶</button>' +
-      '<button data-report title="Вставить полный отчёт машины в поле ввода (без отправки)">⌨</button>' +
-      '<button data-copy title="Скопировать последний ответ">⎘</button>' +
-      '<button data-rep title="Скопировать полный отчёт машины в буфер">⧉</button>' +
-      '<button data-diag title="Собрать сведения о странице (капча / Продолжить / ошибки) в буфер">ⓘ</button>' +
-      '<span class="st"></span></div>';
-    const h = sr.querySelector('.h');
-    if (CFG.pos) { h.style.left = CFG.pos[0] + 'px'; h.style.top = CFG.pos[1] + 'px'; h.style.right = 'auto'; h.style.bottom = 'auto'; }
-    h.addEventListener('pointerdown', (e) => {
-      if (e.target.closest('button')) return;
-      const r = h.getBoundingClientRect(); let sx = e.clientX, sy = e.clientY, x = r.left, y = r.top;
-      h.style.left = x + 'px'; h.style.top = y + 'px'; h.style.right = 'auto'; h.style.bottom = 'auto';
-      h.setPointerCapture(e.pointerId);
-      const move = (ev) => { x += ev.clientX - sx; y += ev.clientY - sy; sx = ev.clientX; sy = ev.clientY; h.style.left = Math.max(0, x) + 'px'; h.style.top = Math.max(0, y) + 'px'; };
-      const up = () => { h.removeEventListener('pointermove', move); h.removeEventListener('pointerup', up); CFG.pos = [Math.round(x), Math.round(y)]; saveCfg(); };
-      h.addEventListener('pointermove', move); h.addEventListener('pointerup', up);
-    });
-    sr.querySelector('[data-start]').onclick = () => start().then((r) => toast('промпт вставлен · ' + r.goal.slice(0, 35)));
-    sr.querySelector('[data-report]').onclick = () => toast(api.sendReport(false));
-    sr.querySelector('[data-copy]').onclick = () => { if (!api.lastAnswer) return toast('нет ответа'); toClipboard(api.lastAnswer).then((ok) => toast(ok ? 'ответ скопирован' : 'копирование отклонено')); };
-    sr.querySelector('[data-rep]').onclick = () => api.copyReport().then((ok) => toast(ok ? 'отчёт скопирован' : 'копирование отклонено'));
-    sr.querySelector('[data-diag]').onclick = () => api.diag();
+  function paintBar() {
+    const b = document.getElementById('oxa-bar'); if (!b) return;
+    const t = stateText(), el = b.querySelector('.st');
+    if (el && el.textContent !== 'состояние: ' + t) el.textContent = 'состояние: ' + t;
+    if (b.dataset.state !== t) b.dataset.state = t;
+  }
+  function barNote(m) {
+    const b = document.getElementById('oxa-bar'), el = b && b.querySelector('.st');
+    if (el) el.textContent = 'состояние: ' + stateText() + ' · ' + m;
+    clearTimeout(noteTimer); noteTimer = setTimeout(paintBar, 3000);
+  }
+  function attachBar() {
+    if (!document.getElementById('oxa-bar-css')) {
+      const style = document.createElement('style'); style.id = 'oxa-bar-css'; style.textContent = BAR_CSS;
+      (document.head || document.documentElement).appendChild(style);
+    }
+    let bar = document.getElementById('oxa-bar');
+    const box = document.querySelector('.input-box, .empty-input-box');
+    if (!box || !box.parentNode) return;
+    if (!bar) {
+      bar = document.createElement('div'); bar.id = 'oxa-bar';
+      bar.innerHTML = '<span class="st" title="Состояние машины и харнесса">состояние: ждёт</span>' +
+        '<span class="sep"></span>' +
+        '<button type="button" data-act="insert" title="Вставить полный отчёт машины в поле ввода (без отправки)">⤓</button>' +
+        '<button type="button" data-act="insert-send" title="Вставить отчёт и отправить (если машина свободна)">↥</button>' +
+        '<button type="button" data-act="restart" title="Перезапустить машину (убить воркер Pyodide; /home сохранится)">⟳</button>' +
+        '<button type="button" data-act="start" title="Старт: вставить TL_PROMPT; цель = текст поля ввода или «исследуй окружение и дай отчёт»">▶</button>' +
+        '<span class="sep"></span>' +
+        '<button type="button" data-act="copy-all" title="Скопировать все ответы модели из chattest_chats в буфер">⎘</button>' +
+        '<button type="button" data-act="copy-dom" title="Скопировать диагностику + DOM страницы в буфер">⧉</button>';
+      bar.addEventListener('click', (e) => {
+        const b = e.target.closest('button[data-act]'); if (!b) return;
+        e.preventDefault(); e.stopPropagation();
+        switch (b.dataset.act) {
+          case 'insert': barNote(api.sendReport(false)); break;
+          case 'insert-send': barNote(api.sendReport(true)); break;
+          case 'restart': W.OxMachine && W.OxMachine.stop(); sStatus('машина перезапущена (/home сохранён)'); barNote('перезапуск'); break;
+          case 'start': start().then((r) => barNote('промпт вставлен · ' + r.goal.slice(0, 30))); break;
+          case 'copy-all': api.copyAllAnswers().then((ok) => barNote(ok ? 'все ответы скопированы' : 'копирование отклонено')); break;
+          case 'copy-dom': api.copyDOM().then((ok) => barNote(ok ? 'DOM скопирован' : 'копирование отклонено')); break;
+        }
+      });
+    }
+    if (bar.parentNode !== box.parentNode || bar.nextElementSibling !== box) box.parentNode.insertBefore(bar, box);
+    paintBar();
   }
   const mark = () => { try { document.documentElement.setAttribute('data-oxagent', '2'); } catch (_) {} };
   if (document.documentElement) mark(); else document.addEventListener('DOMContentLoaded', mark, {once: true});
-  const ui = () => { try { toolbar(); } catch (e) { log('UI: ' + e); } };
+  const ui = () => { try { attachBar(); } catch (e) { log('UI: ' + e); } };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', ui, {once: true}); else ui();
-  log('installed v2.5 (TVP harness, no floating windows, auto-send=' + loop.send + ', logs()/copy*())');
+  if (W.OxMachine && W.OxMachine.onStatus) W.OxMachine.onStatus(paintBar);
+  log('installed v2.6 (inline status bar above composer, no floating windows, auto-send=' + loop.send + ')');
   tick();
 })();
