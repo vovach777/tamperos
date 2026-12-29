@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         oxalpha.com — UTF-8 fix + TVP harness
 // @namespace    oxalpha
-// @version      2.1
+// @version      2.2
 // @description  Port of TamperOS 0.4.7 TVP harness without floating windows or fetch capture: UTF-8/SSE fix, localStorage answer source, Pyodide machine via OxMachine, fullReport, Continue stitching, DONE/Итог, session log, console commands.
 // @match        *://oxalpha.com/*
 // @run-at       document-start
@@ -403,7 +403,26 @@
     stop: () => { loop.on = false; sStatus('остановлено вручную'); },
     collectDiag,
     diag: () => { const d = collectDiag(); W.__oxalphaAgent.lastDiag = d; navigator.clipboard.writeText(d).catch(() => {}); console.log(d); return d; },
-    session: () => sess
+    session: () => sess,
+    // Лог машины из IndexedDB tamperos/sessions: по умолчанию текущая сессия, all=true — все.
+    logs: (all) => new Promise((resolve) => {
+      try {
+        const rq = indexedDB.open('tamperos', 1);
+        rq.onerror = () => resolve('');
+        rq.onsuccess = () => {
+          const d = rq.result;
+          const q = d.transaction('sessions').objectStore('sessions').getAll();
+          q.onerror = () => { d.close(); resolve(''); };
+          q.onsuccess = () => {
+            const ss = (q.result || []).sort((a, b) => String(b.started).localeCompare(String(a.started)));
+            const src = all ? ss : (sess ? [sess] : ss.slice(0, 1));
+            const out = src.map((s) => '# ' + s.id + ' (' + s.status + ', шагов ' + s.steps + ', цель: ' + (s.goal || '—') + ')\n\n' +
+              s.events.map((e) => e.kind === 'run' ? '[прогон] ' + e.total + '\n' + e.report : e.kind === 'note' ? '> ' + e.text : '').filter(Boolean).join('\n\n')).join('\n\n---\n\n');
+            d.close(); resolve(out);
+          };
+        };
+      } catch (e) { resolve(''); }
+    })
   });
   W.__oxalphaAgent = api;
 
@@ -450,6 +469,6 @@
   if (document.documentElement) mark(); else document.addEventListener('DOMContentLoaded', mark, {once: true});
   const ui = () => { try { toolbar(); } catch (e) { log('UI: ' + e); } };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', ui, {once: true}); else ui();
-  log('installed v2.1 (TVP harness, no floating windows, auto-send=' + loop.send + ', tl-fix)');
+  log('installed v2.2 (TVP harness, no floating windows, auto-send=' + loop.send + ', logs())');
   tick();
 })();
