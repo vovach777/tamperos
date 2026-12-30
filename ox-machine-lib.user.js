@@ -1,16 +1,16 @@
 // ==UserScript==
 // @name         OxMachine Core
 // @namespace    oxmachine
-// @version      1.0.2
+// @version      1.1.0
 // @description  Isolated Pyodide/TVP computation machine as a library. No site hooks, no fetch wrapping, no UI. Exposes unsafeWindow.OxMachine.
 // @updateURL    https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos2/ox-machine-lib.user.js
 // @downloadURL  https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos2/ox-machine-lib.user.js
 // @match        *://*/*
 // @noframes
 // @run-at       document-start
-// @resource     worker  https://raw.githubusercontent.com/vovach777/tamperos/main/worker.js
-// @resource     runner  https://raw.githubusercontent.com/vovach777/tamperos/main/runner_tamperos.py
-// @resource     hxzip   https://raw.githubusercontent.com/vovach777/tamperos/main/hxbrowser.zip
+// @resource     worker  https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos2/worker.js
+// @resource     runner  https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos2/runner_tamperos.py
+// @resource     hxzip   https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos2/hxbrowser.zip
 // @grant        GM_getResourceText
 // @grant        GM_getResourceURL
 // @grant        unsafeWindow
@@ -21,6 +21,7 @@
   const W = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
   const L = (m) => console.log('[oxmachine]', m);
   const listeners = new Set();
+  const renderListeners = new Set();
   const status = () => ({state: K.state, boots: K.boots, mode: kMode(), err: K.err, info: Object.assign({}, K.info)});
   const wantRender = () => { for (const f of listeners) try { f(status()); } catch (_) {} };
 
@@ -73,6 +74,10 @@
     }
     function onWorker(e) {
       const m = e.data;
+      if (m.k === 'render') {
+        for (const f of renderListeners) try { f({content: m.content, title: m.title || '', mime: m.mime || 'text/plain'}); } catch (_) {}
+        return;
+      }
       if (m.k === 'slot') {
         K.slot = m; clearTimeout(K.slotTimer);
         K.slotTimer = setTimeout(() => {
@@ -133,6 +138,13 @@
           if (r.k === 'killed') return {ok: true, result: {summary: 'hx: шаг остановлен по таймауту', hx: {kind: 'killed'}}};
           return {ok: false, error: r.error || 'hx не ответил'};
         }
+        if (kind === 'read' || kind === 'ls' || kind === 'zip' || kind === 'unzip' ||
+            kind === 'ensure' || kind === 'http' || kind === 'defs' || kind === 'write') {
+          const r = await kCall(extra.msg || {k: kind}, extra.transfer);
+          if (r.k === 'done') return {ok: true, result: r};
+          if (r.k === 'killed') return {ok: false, error: 'машина остановлена по таймауту'};
+          return {ok: false, error: r.error || 'машина: ' + kind + ' не ответила'};
+        }
         throw new Error('неизвестный вид запроса ' + kind);
       } catch (e) { return {ok: false, error: e.message || String(e)}; }
     }
@@ -145,9 +157,34 @@
     K.waiting.clear();
     kSay('остановлена');
   }
+  const val = (r) => { if (!r.ok) throw new Error(r.error); return r.result; };
   W.OxMachine = Object.freeze({
     runTvp: (doc) => request('tvp', doc),
     save: (path, text) => request('save', text, null, {path}),
+    read: (path) => request('read', null, null, {msg: {k: 'read', path}}).then((r) => val(r).text),
+    ls: () => request('ls', null, null, {msg: {k: 'ls'}}).then((r) => val(r).files),
+    zip: () => request('zip', null, null, {msg: {k: 'zip'}}).then((r) => val(r).data),
+    unzip: (data) => request('unzip', null, null, {msg: {k: 'unzip', data}, transfer: [data]}),
+    // Пакеты: ensure('numpy','pandas'), ensure('date'), ensure('plot'), ensure('full')
+    ensure: (pkgs) => request('ensure', null, null, {msg: {k: 'ensure', packages: pkgs}}),
+    // HTTP из воркера через pyodide.http.pyfetch (только CORS-разрешённые / внешние URL)
+    http: (method, url, body, headers) => request('http', null, null,
+      {msg: {k: 'http', method: method || 'GET', url, body, headers}}).then((r) => val(r).http),
+    // Библиотека !def в /home/tos_defs.py: defs('list'|'set'|'add'|'clear', text)
+    defs: (op, text) => request('defs', null, null, {msg: {k: 'defs', op: op || 'list', text}}),
+    // Персистентное состояние в /home/tos_state.json (IDBFS, переживает перезагрузку)
+    saveState: (obj) => request('save', JSON.stringify(obj, null, 2), null, {path: 'tos_state.json'}),
+    loadState: () => request('read', null, null, {msg: {k: 'read', path: 'tos_state.json'}}).then((r) => {
+      if (!r.ok) return null;
+      try { return JSON.parse(r.result.text); } catch (_) { return null; }
+    }),
+    // Мост рендера: воркер шлёт {k:'render'}, главный поток подписывается через onRender
+    render: (content, title, mime) => {
+      const p = {content: String(content), title: title || '', mime: mime || 'text/plain'};
+      for (const f of renderListeners) try { f(p); } catch (_) {}
+      return p;
+    },
+    onRender: (cb) => { renderListeners.add(cb); return () => renderListeners.delete(cb); },
     hx: (opts) => request('hx', null, null, {hx: opts || {}}),
     status,
     onStatus: (cb) => { listeners.add(cb); return () => listeners.delete(cb); },

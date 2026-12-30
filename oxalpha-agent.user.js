@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         oxalpha.com — UTF-8 fix + TVP harness
 // @namespace    oxalpha
-// @version      3.1
-// @description  Port of TamperOS 0.4.7 TVP harness with inline status bar above composer, no floating windows or fetch capture: UTF-8/SSE fix, localStorage answer source, Pyodide machine via OxMachine, fullReport, Continue stitching, DONE/Итог, session log, console commands, delivery check with report preservation on 429/limit.
+// @version      3.2
+// @description  Port of TamperOS 0.4.7 TVP harness with inline status bar above composer, no floating windows or fetch capture: UTF-8/SSE fix, localStorage answer source, Pyodide machine via OxMachine (IDBFS /home, ensure/packages, HTTP, reusable !def library, render bridge), fullReport, Continue stitching, DONE/Итог, session log, console commands, delivery check with report preservation on 429/limit.
 // @updateURL    https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos2/oxalpha-agent.user.js
 // @downloadURL  https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos2/oxalpha-agent.user.js
 // @match        *://oxalpha.com/*
@@ -486,6 +486,9 @@
       loop.steps++;
       const total = (r.result.summary.match(/total: [^\n]*/) || [''])[0];
       sLog('run', {doc, report: rep, total, sent: false});
+      // Персистентная копия отчёта в /home/tos_state.json (IDBFS) — переживает перезагрузку страницы
+      M.saveState({lastReport: rep, lastDoc: doc, goal: loop.goal, total, savedAt: new Date().toISOString()})
+        .catch((e) => log('сохранение состояния в /home: ' + e));
       console.log('[oxalpha-agent] ОТЧЁТ МАШИНЫ\n' + rep);
       if (loop.send) {
         // только ручной/явно разрешённый режим; по умолчанию выключен из-за капчи
@@ -703,7 +706,47 @@
           };
         };
       } catch (e) { resolve(''); }
-    })
+    }),
+    // ---- OxMachine 1.1.0: пакеты, дефы, HTTP, /home и мост рендера ----
+    ensure: (...pkgs) => {
+      const M = W.OxMachine;
+      if (!M || !M.ensure) return Promise.resolve('нужна OxMachine >= 1.1.0');
+      const list = pkgs.length === 1 && Array.isArray(pkgs[0]) ? pkgs[0] : pkgs;
+      return M.ensure(list).then((r) => {
+        const msg = r.ok ? 'пакеты: ' + JSON.stringify(r.result.installed) : 'ensure: ' + r.error;
+        sStatus(msg); return msg;
+      });
+    },
+    defs: (op, text) => {
+      const M = W.OxMachine;
+      if (!M || !M.defs) return Promise.resolve('нужна OxMachine >= 1.1.0');
+      return M.defs(op || 'list', text).then((r) => {
+        if (!r.ok) { sStatus('дефы: ' + r.error); return r.error; }
+        sStatus('дефы [' + (r.result.names || []).join(', ') + ']');
+        return r.result;
+      });
+    },
+    http: (method, url, body, headers) => {
+      const M = W.OxMachine;
+      if (!M || !M.http) return Promise.resolve({status: 0, ok: false, error: 'нужна OxMachine >= 1.1.0'});
+      return M.http(method, url, body, headers);
+    },
+    fs: () => (W.OxMachine && W.OxMachine.ls) ? W.OxMachine.ls() : Promise.resolve([]),
+    readHome: (path) => (W.OxMachine && W.OxMachine.read) ? W.OxMachine.read(path) : Promise.resolve(''),
+    saveHome: (path, text) => (W.OxMachine && W.OxMachine.save) ? W.OxMachine.save(path, text) : Promise.resolve('нужна OxMachine'),
+    persistedState: () => (W.OxMachine && W.OxMachine.loadState) ? W.OxMachine.loadState() : Promise.resolve(null),
+    restorePersisted: () => {
+      const M = W.OxMachine;
+      if (!M || !M.loadState) return Promise.resolve('');
+      return M.loadState().then((s) => {
+        if (s && s.lastReport) {
+          loop.lastReport = s.lastReport; loop.awaiting = false; loop.lastError = null;
+          api.lastError = null; paintBar(); return s.lastReport;
+        }
+        return '';
+      });
+    },
+    render: (content, title, mime) => (W.OxMachine && W.OxMachine.render) ? W.OxMachine.render(content, title, mime) : null
   });
   W.__oxalphaAgent = api;
 
@@ -722,7 +765,16 @@
     'min-width:24px;height:24px;padding:0 5px;cursor:pointer;font:12px/1 sans-serif}' +
     '#oxa-bar button:hover{background:#2b3550;border-color:#4a5a80}' +
     '#oxa-bar button:disabled{opacity:.35;cursor:default}' +
-    '#oxa-bar button:disabled:hover{background:transparent;border-color:transparent}';
+    '#oxa-bar button:disabled:hover{background:transparent;border-color:transparent}' +
+    '#oxa-render{margin:0 0 6px;padding:6px 8px;border:1px solid #3b4255;border-radius:8px;' +
+    'background:#14171f;color:#e8ecf4;font:12px/1.4 ui-monospace,Consolas,monospace;' +
+    'max-height:320px;display:flex;flex-direction:column;gap:6px}' +
+    '#oxa-render .hd{display:flex;align-items:center;gap:6px;color:#8fa3c8}' +
+    '#oxa-render .hd .ttl{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}' +
+    '#oxa-render .hd button{background:transparent;color:#e8ecf4;border:1px solid #3b4255;border-radius:5px;' +
+    'min-width:22px;height:22px;cursor:pointer;font:12px/1 sans-serif}' +
+    '#oxa-render .body{overflow:auto;white-space:pre-wrap;word-break:break-word;margin:0}' +
+    '#oxa-render img{max-width:100%;max-height:260px;object-fit:contain}';
   const STATE_HINT = {
     'готов к отправке': 'Ответ готов и ждёт отправки: ↥ отправить в чат, ⤓ вставить в поле',
     'отправка…': 'Ответ в стадии отправки: ждём подтверждения доставки в chattest_chats',
@@ -775,6 +827,43 @@
     if (el) el.textContent = 'состояние: ' + stateText() + ' · ' + m;
     clearTimeout(noteTimer); noteTimer = setTimeout(paintBar, 3000);
   }
+  // Инлайновый вывод от !def render() / render_plot() из воркера — без плавающих окон.
+  function drawRender(p) {
+    const bar = document.getElementById('oxa-bar');
+    if (!bar || !bar.parentNode) return;
+    const raw = String(p.content == null ? '' : p.content);
+    const cut = raw.length > 200000;
+    const bodyText = cut ? raw.slice(0, 200000) + '\n… (обрезано, всего ' + raw.length + ' симв.)' : raw;
+    let box = document.getElementById('oxa-render');
+    if (!box) {
+      box = document.createElement('div'); box.id = 'oxa-render';
+      const hd = document.createElement('div'); hd.className = 'hd';
+      const ttl = document.createElement('span'); ttl.className = 'ttl';
+      const cp = document.createElement('button'); cp.type = 'button'; cp.title = 'Скопировать вывод'; cp.textContent = '⎘';
+      const cl = document.createElement('button'); cl.type = 'button'; cl.title = 'Закрыть вывод'; cl.textContent = '×';
+      cp.addEventListener('click', () => toClipboard(raw).then((ok) => barNote(ok ? 'вывод скопирован' : 'копирование отклонено')));
+      cl.addEventListener('click', () => box.remove());
+      hd.append(ttl, cp, cl);
+      const bd = document.createElement('div'); bd.className = 'body';
+      box.append(hd, bd);
+      bar.parentNode.insertBefore(box, bar);
+    }
+    const ttl = box.querySelector('.ttl'), bd = box.querySelector('.body');
+    ttl.textContent = 'вывод машины' + (p.title ? ': ' + p.title : '') + (p.mime === 'image/png' ? ' · PNG' : '');
+    ttl.title = p.title || 'вывод !def render() / render_plot()';
+    bd.textContent = '';
+    if (p.mime === 'image/png') {
+      const img = document.createElement('img');
+      img.alt = p.title || 'график машины';
+      img.src = 'data:image/png;base64,' + bodyText.replace(/\s+/g, '');
+      bd.appendChild(img);
+    } else {
+      const pre = document.createElement('pre');
+      pre.style.margin = '0';
+      pre.textContent = bodyText;
+      bd.appendChild(pre);
+    }
+  }
   function attachBar() {
     blockSiteSend();
     if (!document.getElementById('oxa-bar-css')) {
@@ -816,6 +905,7 @@
   const ui = () => { try { attachBar(); } catch (e) { log('UI: ' + e); } };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', ui, {once: true}); else ui();
   if (W.OxMachine && W.OxMachine.onStatus) W.OxMachine.onStatus(paintBar);
-  log('installed v3.1 (hook inserts report+question, manual send always unlocked on ready, auto-send=' + loop.send + ')');
+  if (W.OxMachine && W.OxMachine.onRender) W.OxMachine.onRender(drawRender);
+  log('installed v3.2 (OxMachine 1.1.0: IDBFS /home + state, ensure/packages, HTTP, !def library, render bridge; auto-send=' + loop.send + ')');
   tick();
 })();
