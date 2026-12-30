@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         oxalpha.com — UTF-8 fix + TVP harness
 // @namespace    oxalpha
-// @version      2.8.5
+// @version      2.8.6
 // @description  Port of TamperOS 0.4.7 TVP harness with inline status bar above composer, no floating windows or fetch capture: UTF-8/SSE fix, localStorage answer source, Pyodide machine via OxMachine, fullReport, Continue stitching, DONE/Итог, session log, console commands, delivery check with report preservation on 429/limit.
 // @updateURL    https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos2/oxalpha-agent.user.js
 // @downloadURL  https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos2/oxalpha-agent.user.js
@@ -211,6 +211,7 @@
   // start(task, immediately=false): цель = task || поле ввода || «исследуй окружение и дай отчёт».
   // immediately === true → промпт вставляется И сразу отправляется; иначе только вставляется.
   async function start(task, immediately) {
+    if (uiLocked()) return {ok: false, locked: true, status: idle('интерфейс заблокирован: задача ещё выполняется')};
     const goal = String(task || readInput() || 'исследуй окружение и дай отчёт').trim();
     const prompt = await buildPrompt(goal);
     W.__oxalphaAgent.lastPrompt = prompt;
@@ -359,7 +360,7 @@
       if (!doc) { doc = docFromDOM(); source = 'экран'; }
       if (!doc) {
         if (tlIsDone(text)) {
-          loop.steps = 0; sStatus('DONE: модель закончила, итог в чате'); loop.on = false;
+          loop.steps = 0; loop.awaiting = false; sStatus('DONE: модель закончила, итог в чате'); loop.on = false;
           return;
         }
         if (tlLooksFinal(text)) { sStatus('похоже на итог без DONE: «закончить» или «напомнить формат»?'); return; }
@@ -370,7 +371,7 @@
           sStatus(`нет документа ТВП (${why}) — напоминание ${loop.reminds}/2`);
           return;
         }
-        loop.steps = 0; sStatus(`нет документа ТВП (${why}) — жду тебя`);
+        loop.steps = 0; loop.awaiting = false; sStatus(`нет документа ТВП (${why}) — жду тебя`);
         return;
       }
       loop.reminds = 0;
@@ -506,7 +507,10 @@
     loop, lastAnswer: '', lastResult: null, lastPrompt: '', lastDoc: '', lastReport: '', lastDiag: '', lastError: null,
     status: () => W.OxMachine ? W.OxMachine.status() : null,
     start, sendPrompt: start, prompt: start,
-    runNow: (immediately) => { const t = lastAnswerRaw(); return t ? onAnswer(t) : null; },
+    runNow: (immediately) => {
+      if (uiLocked()) return idle('интерфейс заблокирован: задача ещё выполняется');
+      const t = lastAnswerRaw(); return t ? onAnswer(t) : null;
+    },
     report: () => loop.lastReport || loop.pendingReport || (W.__oxalphaAgent.lastResult ? fullReport(W.__oxalphaAgent.lastResult, 'localStorage', loop.lastDoc) : ''),
     // Восстановить отчёт после лимита/ошибки отправки (из памяти или из лога текущей сессии)
     restore: () => {
@@ -522,8 +526,7 @@
       return txt || '';
     },
     sendReport: (immediately) => {
-      const st = W.OxMachine && W.OxMachine.status();
-      if (loop.busy || (st && /считает|загрузка|перезапуск/i.test(st.state || ''))) return Promise.resolve(idle('жду машину: отчёт не отправлен'));
+      if (uiLocked()) return Promise.resolve(idle('интерфейс заблокирован: задача ещё выполняется'));
       const rep = api.report();
       if (!rep) return Promise.resolve(idle('машина пустая: отчёта ещё нет'));
       if (immediately !== true) return Promise.resolve(paste(rep, false) ? 'отчёт в поле ввода' : 'поле ввода не найдено');
@@ -538,6 +541,12 @@
         .finally(() => { loop.sending = false; paintBar(); });
     },
     stop: () => { loop.on = false; sStatus('остановлено вручную'); },
+    // Принудительно снять блокировку интерфейса (если задача зависла / отправка не подтвердилась)
+    unlock: () => {
+      loop.sending = false; loop.awaiting = false; loop.busy = false;
+      sStatus('блокировка снята вручную');
+      return 'разблокировано';
+    },
     collectDiag,
     diag: () => { const d = collectDiag(); W.__oxalphaAgent.lastDiag = d; toClipboard(d); console.log(d); return d; },
     session: () => sess,
@@ -593,7 +602,9 @@
     '#oxa-bar .sep{width:1px;height:14px;background:#3b4255;margin:0 2px}' +
     '#oxa-bar button{background:transparent;color:#e8ecf4;border:1px solid transparent;border-radius:5px;' +
     'min-width:24px;height:24px;padding:0 5px;cursor:pointer;font:12px/1 sans-serif}' +
-    '#oxa-bar button:hover{background:#2b3550;border-color:#4a5a80}';
+    '#oxa-bar button:hover{background:#2b3550;border-color:#4a5a80}' +
+    '#oxa-bar button:disabled{opacity:.35;cursor:default}' +
+    '#oxa-bar button:disabled:hover{background:transparent;border-color:transparent}';
   const STATE_HINT = {
     'готов к отправке': 'Ответ готов и ждёт отправки: ↥ отправить в чат, ⤓ вставить в поле',
     'отправка…': 'Ответ в стадии отправки: ждём подтверждения доставки в chattest_chats',
@@ -606,6 +617,11 @@
     'ждёт': 'Ожидание ответа модели или запуска'
   };
   let noteTimer = 0;
+  // Задача ушла / считается: блокируем действия харнесса, чтобы не перезаписать поле и не дублировать отправку
+  function uiLocked() {
+    const st = W.OxMachine && W.OxMachine.status(), s = (st && st.state) || '';
+    return !!(loop.sending || loop.awaiting || loop.busy || /считает|загрузка|перезапуск/i.test(s));
+  }
   function stateText() {
     const st = W.OxMachine && W.OxMachine.status(), s = (st && st.state) || '';
     if (captchaVisible()) return 'капча';
@@ -620,11 +636,15 @@
   }
   function paintBar() {
     const b = document.getElementById('oxa-bar'); if (!b) return;
-    const t = stateText(), el = b.querySelector('.st');
+    const t = stateText(), el = b.querySelector('.st'), locked = uiLocked();
     if (el) {
       if (el.textContent !== 'состояние: ' + t) el.textContent = 'состояние: ' + t;
-      if (STATE_HINT[t]) el.title = STATE_HINT[t];
+      if (STATE_HINT[t]) el.title = STATE_HINT[t] + (locked ? ' · заблокировано, пока задача выполняется (⟳ / __oxalphaAgent.unlock() снимает)' : '');
     }
+    ['insert', 'insert-send', 'start'].forEach((a) => {
+      const btn = b.querySelector('button[data-act="' + a + '"]');
+      if (btn) btn.disabled = locked;
+    });
     if (b.dataset.state !== t) b.dataset.state = t;
   }
   function barNote(m) {
@@ -657,7 +677,7 @@
         switch (b.dataset.act) {
           case 'insert': api.sendReport(false).then(barNote); break;
           case 'insert-send': api.sendReport(true).then(barNote); break;
-          case 'restart': W.OxMachine && W.OxMachine.stop(); sStatus('машина перезапущена (/home сохранён)'); barNote('перезапуск'); break;
+          case 'restart': W.OxMachine && W.OxMachine.stop(); api.unlock(); barNote('перезапуск + разблокировка'); break;
           case 'start': start().then((r) => barNote('промпт вставлен · ' + r.goal.slice(0, 30))); break;
           case 'copy-all': api.copyAllAnswers().then((ok) => barNote(ok ? 'все ответы скопированы' : 'копирование отклонено')); break;
           case 'copy-dom': api.copyDOM().then((ok) => barNote(ok ? 'DOM скопирован' : 'копирование отклонено')); break;
@@ -672,6 +692,6 @@
   const ui = () => { try { attachBar(); } catch (e) { log('UI: ' + e); } };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', ui, {once: true}); else ui();
   if (W.OxMachine && W.OxMachine.onStatus) W.OxMachine.onStatus(paintBar);
-  log('installed v2.8.5 (single Enter dispatch, no double send, ready-for-send state, auto-send=' + loop.send + ')');
+  log('installed v2.8.6 (UI lock while task in flight, single Enter dispatch, auto-send=' + loop.send + ')');
   tick();
 })();
