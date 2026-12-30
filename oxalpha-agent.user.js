@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         oxalpha.com — UTF-8 fix + TVP harness
 // @namespace    oxalpha
-// @version      2.8
+// @version      2.8.1
 // @description  Port of TamperOS 0.4.7 TVP harness with inline status bar above composer, no floating windows or fetch capture: UTF-8/SSE fix, localStorage answer source, Pyodide machine via OxMachine, fullReport, Continue stitching, DONE/Итог, session log, console commands, delivery check with report preservation on 429/limit.
 // @match        *://oxalpha.com/*
 // @run-at       document-start
@@ -296,10 +296,12 @@
     }
     return null;
   }
-  let seenErr = lastErrorMsg();
+  const errKey = (m) => m ? String(m.timestamp || '') + '|' + String(m.content || '') : '';
+  let seenErrKey = errKey(lastErrorMsg());
   function handleTransportError(m) {
-    if (!m || seenErr === m) return null;
-    seenErr = m;
+    const k = errKey(m);
+    if (!m || k === seenErrKey) return null;
+    seenErrKey = k;
     const text = String(m.content || '');
     const lim = !!m.limitExhausted || /429|лимит|limit|turnstile|капч/i.test(text);
     W.__oxalphaAgent.lastError = {text: text.slice(0, 500), limitExhausted: lim, limitType: m.limitType || 'default'};
@@ -646,6 +648,6 @@
   const ui = () => { try { attachBar(); } catch (e) { log('UI: ' + e); } };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', ui, {once: true}); else ui();
   if (W.OxMachine && W.OxMachine.onStatus) W.OxMachine.onStatus(paintBar);
-  log('installed v2.8 (delivery check + report preserved on 429/limit, no floating windows, auto-send=' + loop.send + ')');
+  log('installed v2.8.1 (delivery check + report preserved on 429/limit, no floating windows, auto-send=' + loop.send + ')');
   tick();
 })();
