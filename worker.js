@@ -13,6 +13,9 @@
 //                  {k:'ensure', id, packages} поставить пакеты (pyodide / micropip)
 //                  {k:'http', id, method, url, body, headers}  HTTP-запрос через pyfetch
 //                  {k:'defs', id, op, text}   библиотека !def в /home/tos_defs.py (list/set/add/clear)
+//                  {k:'hibernate', id}        снять гибернацию (journal/vars/пакеты) в /home/tos_hibernate.json
+//                  {k:'wake', id}             проснуться: загрузить гибернацию и поставить пакеты
+//                  {k:'wipe', id}             очистить /home (с сохранением самого монтирования IDBFS)
 //   worker → main: {k:'ready', version} | {k:'slot', t, table, n} | {k:'slotend'}
 //                  {k:'render', content, title, mime} | {k:'domreq', id, op, payload}
 //                  {k:'done', id, ...} | {k:'fail', id, error}
@@ -262,6 +265,34 @@ def _tos_ls():
             p = os.path.join(root, f)
             out.append([os.path.relpath(p, "${HOME}"), os.path.getsize(p)])
     return sorted(out)
+def _tos_hibernate():
+    import json as _json
+    snap = {}
+    for k, v in list(_tvp_persist.items()):
+        try:
+            _json.dumps(v)
+            snap[k] = v
+        except Exception:
+            snap[k] = repr(v)
+    return _json.dumps({"journal": repr(_tvp_persist), "vars": snap})
+def _tos_unhibernate(blob):
+    import json as _json
+    d = _json.loads(blob)
+    if isinstance(d, dict) and "vars" in d: d = d["vars"]
+    if not isinstance(d, dict): return 0
+    for k, v in d.items():
+        _tvp_persist[k] = v
+    return len(d)
+def _tos_wipe():
+    import os, shutil
+    n = 0
+    for name in list(os.listdir("${HOME}")):
+        p = os.path.join("${HOME}", name)
+        if os.path.isdir(p) and not os.path.islink(p):
+            shutil.rmtree(p); n += 1
+        else:
+            os.remove(p); n += 1
+    return n
 async def _tos_ensure(names):
     import json as _json, micropip, pyodide_js
     out = []
@@ -385,6 +416,31 @@ async function handle(m) {
         return {text: body, names};
       }
       throw new Error('неизвестная операция defs: ' + op);
+    }
+    case 'hibernate': {
+      const snap = JSON.parse(g.get('_tos_hibernate')());
+      const doc = {
+        at: new Date().toISOString(), version: 1,
+        packages: Array.from(installedPkgs),
+        journal: snap.journal, vars: snap.vars,
+        files: toJs(g.get('_tos_ls')()).length
+      };
+      py.FS.writeFile(HOME + '/tos_hibernate.json', new TextEncoder().encode(JSON.stringify(doc, null, 2)));
+      await syncfs(false);
+      return {hibernated: true, packages: doc.packages, vars: Object.keys(snap.vars || {}).length, files: doc.files};
+    }
+    case 'wake': {
+      let doc = null;
+      try { doc = JSON.parse(py.FS.readFile(HOME + '/tos_hibernate.json', 'utf8')); } catch (_) {}
+      const restored = doc ? g.get('_tos_unhibernate')(JSON.stringify(doc.vars || {})) : 0;
+      const pkgs = (doc && Array.isArray(doc.packages)) ? doc.packages : [];
+      const r = pkgs.length ? await ensurePackages(pkgs) : {installed: []};
+      return {woke: true, loaded: !!doc, vars: restored, packages: r.installed || [], at: doc && doc.at};
+    }
+    case 'wipe': {
+      const n = g.get('_tos_wipe')();
+      await syncfs(false);
+      return {removed: n};
     }
     case 'hx': {                                   // харнесс hx (контракт v3 и др.) прямо здесь, см. hxbrowser/tos_hx.py
       await hxReady();

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         oxalpha.com — UTF-8 fix + TVP harness
 // @namespace    oxalpha
-// @version      3.4
+// @version      3.5
 // @description  Port of TamperOS 0.4.7 TVP harness with inline status bar above composer, no floating windows or fetch capture: UTF-8/SSE fix, localStorage answer source, Pyodide machine via OxMachine (IDBFS /home, ensure/packages, HTTP, reusable !def library, render bridge, DOM find/highlight/templates), fullReport, Continue stitching, DONE/Итог, session log, console commands, delivery check with report preservation on 429/limit.
 // @updateURL    https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos2/oxalpha-agent.user.js
 // @downloadURL  https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos2/oxalpha-agent.user.js
@@ -817,7 +817,15 @@
     },
     render: (content, title, mime) => (W.OxMachine && W.OxMachine.render) ? W.OxMachine.render(content, title, mime) : null,
     // DOM-мост из консоли: api.dom('find', {selector:'h1'}), api.dom('templates', {data:{...}}), api.dom('clear')
-    dom: (op, payload) => domOp({op: op || 'find', payload: payload || {}})
+    dom: (op, payload) => domOp({op: op || 'find', payload: payload || {}}),
+    // Включить / выключить (гибернация) ВМ из консоли; без аргумента — переключить
+    power: (on) => {
+      const M = W.OxMachine;
+      if (!M || !M.hibernate) return Promise.resolve('нужна OxMachine >= 1.3.0');
+      const cur = !!(M.status && M.status().powered);
+      if (typeof on === 'boolean' && on === cur) return Promise.resolve(cur ? 'ВМ уже включена' : 'ВМ уже выключена');
+      return togglePower().then(() => (M.status && M.status().powered) ? 'ВМ включена' : 'ВМ в гибернации');
+    }
   });
   W.__oxalphaAgent = api;
 
@@ -837,6 +845,14 @@
     '#oxa-bar button:hover{background:#2b3550;border-color:#4a5a80}' +
     '#oxa-bar button:disabled{opacity:.35;cursor:default}' +
     '#oxa-bar button:disabled:hover{background:transparent;border-color:transparent}' +
+    '#oxa-bar .pwr{display:inline-flex;align-items:center;gap:6px;min-width:78px;height:24px;padding:0 7px 0 3px;' +
+    'border:1px solid #3b4255;border-radius:999px;background:#232936;color:#9fb0cc;' +
+    'font:11px/1 ui-monospace,Consolas,monospace;cursor:pointer;transition:background .2s,border-color .2s,color .2s}' +
+    '#oxa-bar .pwr .knob{width:16px;height:16px;border-radius:50%;background:#64748b;transition:transform .2s,background .2s;box-shadow:0 0 0 1px rgba(0,0,0,.3)}' +
+    '#oxa-bar .pwr[aria-checked="true"]{background:#12392b;border-color:#3b9c6b;color:#9ff0c8}' +
+    '#oxa-bar .pwr[aria-checked="true"] .knob{background:#3b9c6b;transform:translateX(3px);box-shadow:0 0 8px #3b9c6b}' +
+    '#oxa-bar .pwr.busy{opacity:.6;cursor:wait}' +
+    '#oxa-bar .pwr-confirm{border-color:#c44!important;color:#ffb4b4!important;background:#3a1a1a!important}' +
     '#oxa-render{margin:0 0 6px;padding:6px 8px;border:1px solid #3b4255;border-radius:8px;' +
     'background:#14171f;color:#e8ecf4;font:12px/1.4 ui-monospace,Consolas,monospace;' +
     'max-height:320px;display:flex;flex-direction:column;gap:6px}' +
@@ -846,7 +862,15 @@
     'min-width:22px;height:22px;cursor:pointer;font:12px/1 sans-serif}' +
     '#oxa-render .body{overflow:auto;white-space:pre-wrap;word-break:break-word;margin:0}' +
     '#oxa-render img{max-width:100%;max-height:260px;object-fit:contain}' +
-    '.ox-dom-hit{outline:2px solid #3b9c6b!important;outline-offset:2px;background:rgba(59,156,107,.12)!important}';
+    '.ox-dom-hit{outline:2px solid #3b9c6b!important;outline-offset:2px;background:rgba(59,156,107,.12)!important}' +
+    '#oxa-bar .pwr{display:inline-flex;align-items:center;gap:6px;min-width:78px;height:24px;padding:0 7px 0 3px;' +
+    'border:1px solid #3b4255;border-radius:999px;background:#232936;color:#9fb0cc;' +
+    'font:11px/1 ui-monospace,Consolas,monospace;cursor:pointer;transition:background .2s,border-color .2s,color .2s}' +
+    '#oxa-bar .pwr .knob{width:16px;height:16px;border-radius:50%;background:#64748b;transition:transform .2s,background .2s;box-shadow:0 0 0 1px rgba(0,0,0,.3)}' +
+    '#oxa-bar .pwr[aria-checked="true"]{background:#12392b;border-color:#3b9c6b;color:#9ff0c8}' +
+    '#oxa-bar .pwr[aria-checked="true"] .knob{background:#3b9c6b;transform:translateX(3px);box-shadow:0 0 8px #3b9c6b}' +
+    '#oxa-bar .pwr.busy{opacity:.6;cursor:wait}' +
+    '#oxa-bar .pwr-confirm{border-color:#c44!important;color:#ffb4b4!important;background:#3a1a1a!important}';
   const STATE_HINT = {
     'готов к отправке': 'Ответ готов и ждёт отправки: ↥ отправить в чат, ⤓ вставить в поле',
     'отправка…': 'Ответ в стадии отправки: ждём подтверждения доставки в chattest_chats',
@@ -887,6 +911,16 @@
         ? 'Хук вставил отчёт (+ твой вопрос) в поле — нажми «Отправить»'
         : STATE_HINT[t];
       if (hint) el.title = hint + (locked ? ' · заблокировано, пока задача выполняется (⟳ / __oxalphaAgent.unlock() снимает)' : '');
+    }
+    const pwr = document.getElementById('oxa-power');
+    if (pwr) {
+      const on = !!(W.OxMachine && W.OxMachine.status && W.OxMachine.status().powered);
+      if (pwr.getAttribute('aria-checked') !== (on ? 'true' : 'false')) pwr.setAttribute('aria-checked', on ? 'true' : 'false');
+      const lbl = pwr.querySelector('.pwr-lbl');
+      if (lbl) lbl.textContent = on ? 'ВМ ВКЛ' : 'ВМ ВЫКЛ';
+      pwr.title = on
+        ? 'Виртуальная машина включена: нажми, чтобы снять гибернацию и выключить (/home сохранится)'
+        : 'Виртуальная машина выключена: нажми, чтобы проснуться и загрузить персистентную гибернацию';
     }
     ['insert', 'insert-send', 'start'].forEach((a) => {
       const btn = b.querySelector('button[data-act="' + a + '"]');
@@ -1004,6 +1038,60 @@
     }
     return {ok: true, op, count: nodes.length, changed: changed.length, missing: Array.from(missing), items};
   }
+  // Тумблер питания ВМ: ВЫКЛ по умолчанию → проснуться и загрузить гибернацию /home/tos_hibernate.json;
+  // ВЫКЛ → снять гибернацию (journal/vars/пакеты + syncfs) и остановить воркер.
+  async function togglePower() {
+    const M = W.OxMachine, btn = document.getElementById('oxa-power');
+    if (!M || !M.wake || !M.hibernate) { barNote('нужна OxMachine >= 1.3.0'); return; }
+    if (btn) btn.classList.add('busy');
+    try {
+      const on = !(M.status && M.status().powered);
+      if (on) {
+        const r = await M.wake();
+        if (!r.ok) throw new Error(r.error);
+        const res = r.result || {};
+        sStatus('машина включена');
+        barNote('ВМ проснулась' + (res.loaded ? ', гибернация загружена' : ', чистый старт') +
+          (res.vars ? ', vars ' + res.vars : '') + (res.packages && res.packages.length ? ', пакетов ' + res.packages.length : ''));
+      } else {
+        const r = await M.hibernate();
+        if (!r.ok) throw new Error(r.error);
+        M.stop();
+        const res = r.result || {};
+        barNote('ВМ в гибернации: /home/tos_hibernate.json, пакетов ' + ((res.packages || []).length));
+      }
+    } catch (e) { barNote('ВМ: ' + (e.message || e)); }
+    finally { if (btn) btn.classList.remove('busy'); paintBar(); }
+  }
+  // Очистка /home с двухшаговым подтверждением прямо в панели (без модального окна).
+  let wipeArmed = 0, wipeTimer = 0;
+  function disarmWipe() {
+    wipeArmed = 0; clearTimeout(wipeTimer);
+    const bar = document.getElementById('oxa-bar');
+    const b = bar && bar.querySelector('button[data-act="wipe"]');
+    if (b) {
+      b.classList.remove('pwr-confirm'); b.textContent = '⌫';
+      b.title = 'Очистить /home машины (файлы, дефы, гибернация) — требует подтверждения: нажать дважды';
+    }
+  }
+  function wipeHome(b) {
+    if (Date.now() - wipeArmed > 6000) {
+      wipeArmed = Date.now();
+      b.classList.add('pwr-confirm'); b.textContent = '?!';
+      b.title = 'Подтверждение: нажми ещё раз в течение 6 с, чтобы очистить /home машины';
+      barNote('⚠️ очистить /home машины (файлы, дефы, гибернация)? нажми ⌫ ещё раз');
+      clearTimeout(wipeTimer); wipeTimer = setTimeout(disarmWipe, 6000);
+      return;
+    }
+    disarmWipe();
+    const M = W.OxMachine;
+    if (!M || !M.wipe) { barNote('нужна OxMachine >= 1.3.0'); return; }
+    M.wipe().then((r) => {
+      M.stop();
+      barNote(r.ok ? '/home очищена (' + ((r.result && r.result.removed) || 0) + ' записей), ВМ выключена' : 'очистка: ' + r.error);
+      paintBar();
+    }).catch((e) => barNote('очистка: ' + (e.message || e)));
+  }
   function attachBar() {
     installAutoPreamble();
     blockSiteSend();
@@ -1016,7 +1104,9 @@
     if (!box || !box.parentNode) return;
     if (!bar) {
       bar = document.createElement('div'); bar.id = 'oxa-bar';
-      bar.innerHTML = '<span class="st" title="Состояние машины и харнесса">состояние: ждёт</span>' +
+      bar.innerHTML = '<button type="button" id="oxa-power" class="pwr" data-act="power" role="switch" aria-checked="false" title="Виртуальная машина выключена: нажми, чтобы проснуться и загрузить гибернацию"><span class="knob"></span><span class="pwr-lbl">ВМ ВЫКЛ</span></button>' +
+        '<span class="sep"></span>' +
+        '<span class="st" title="Состояние машины и харнесса">состояние: ждёт</span>' +
         '<span class="sep"></span>' +
         '<button type="button" data-act="insert" title="Вставить полный отчёт машины в поле ввода (без отправки)">⤓</button>' +
         '<button type="button" data-act="insert-send" title="Вставить отчёт и отправить (если машина свободна)">↥</button>' +
@@ -1024,11 +1114,14 @@
         '<button type="button" data-act="start" title="Старт: вставить TL_PROMPT; цель = текст поля ввода или «исследуй окружение и дай отчёт»">▶</button>' +
         '<span class="sep"></span>' +
         '<button type="button" data-act="copy-all" title="Скопировать все ответы модели из chattest_chats в буфер">⎘</button>' +
-        '<button type="button" data-act="copy-dom" title="Скопировать диагностику + DOM страницы в буфер">⧉</button>';
+        '<button type="button" data-act="copy-dom" title="Скопировать диагностику + DOM страницы в буфер">⧉</button>' +
+        '<button type="button" data-act="wipe" title="Очистить /home машины (файлы, дефы, гибернация) — требует подтверждения: нажать дважды">⌫</button>';
       bar.addEventListener('click', (e) => {
         const b = e.target.closest('button[data-act]'); if (!b) return;
         e.preventDefault(); e.stopPropagation();
         switch (b.dataset.act) {
+          case 'power': togglePower(); break;
+          case 'wipe': wipeHome(b); break;
           case 'insert': api.sendReport(false).then(barNote); break;
           case 'insert-send': api.sendReport(true).then(barNote); break;
           case 'restart': W.OxMachine && W.OxMachine.stop(); api.unlock(); barNote('перезапуск + разблокировка'); break;
@@ -1048,6 +1141,6 @@
   if (W.OxMachine && W.OxMachine.onStatus) W.OxMachine.onStatus(paintBar);
   if (W.OxMachine && W.OxMachine.onRender) W.OxMachine.onRender(drawRender);
   if (W.OxMachine && W.OxMachine.onDom) W.OxMachine.onDom(domOp);
-  log('installed v3.4 (auto-preamble TL_PROMPT + TOS2 addon before first user send; auto-send=' + loop.send + ')');
+  log('installed v3.5 (VM power toggle + hibernation, /home wipe with 2-step confirm; auto-send=' + loop.send + ')');
   tick();
 })();

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         OxMachine Core
 // @namespace    oxmachine
-// @version      1.2.0
+// @version      1.3.0
 // @description  Isolated Pyodide/TVP computation machine as a library. No site hooks, no fetch wrapping, no UI. Exposes unsafeWindow.OxMachine.
 // @updateURL    https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos2/ox-machine-lib.user.js
 // @downloadURL  https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos2/ox-machine-lib.user.js
@@ -23,10 +23,10 @@
   const listeners = new Set();
   const renderListeners = new Set();
   let domHandler = null;
-  const status = () => ({state: K.state, boots: K.boots, mode: kMode(), err: K.err, info: Object.assign({}, K.info)});
+  const status = () => ({state: K.state, powered: !!K.powered, hibernated: !!K.hibernated, boots: K.boots, mode: kMode(), err: K.err, info: Object.assign({}, K.info)});
   const wantRender = () => { for (const f of listeners) try { f(status()); } catch (_) {} };
 
-    const K = {w: null, state: 'не запущена', info: {}, seq: 0, waiting: new Map(), slot: null, slotTimer: null, ready: null, err: '', boots: 0, ib: null};
+    const K = {w: null, state: 'не запущена', info: {}, seq: 0, waiting: new Map(), slot: null, slotTimer: null, ready: null, err: '', boots: 0, ib: null, powered: false, hibernated: false, woke: false};
     // Прерывание шага: если страница сама изолирована (crossOriginIsolated — заголовки COOP/COEP сайта), слот
     // прерывается через SharedArrayBuffer (KeyboardInterrupt, ядро живёт). Иначе таймаут = перезапуск воркера.
     // Изоляцию скрипт себе не добывает (никаких сервис-воркеров и внешних страниц): только если она уже есть.
@@ -45,6 +45,7 @@
       if (K.ready) return K.ready;
       K.boots++;
       K.ready = (async () => {
+        K.powered = true;
         kSay('загрузка…');
         const src = res('worker'), runner = res('runner');
         if (!src || !runner) throw new Error('у скрипта нет ресурсов worker/runner (переустанови скрипт по ссылке)');
@@ -124,6 +125,8 @@
     async function request(kind, doc, say, extra) {
       try {
         if (!K.w) say && say('поднимаю машину (Pyodide, первый раз ~10–30 с)…');
+        // При первом обращении к проснувшейся машине восстанавливаем гибернацию один раз
+        if (kind !== 'wake' && kind !== 'hibernate' && kind !== 'wipe' && !K.woke) await request('wake');
         if (kind === 'tvp') {
           const r = await kCall({k: 'tvp', doc});
           if (r.k === 'done') return {ok: true, result: {summary: r.summary, results: r.results, journal: r.journal}};
@@ -150,9 +153,15 @@
           return {ok: false, error: r.error || 'hx не ответил'};
         }
         if (kind === 'read' || kind === 'ls' || kind === 'zip' || kind === 'unzip' ||
-            kind === 'ensure' || kind === 'http' || kind === 'defs' || kind === 'write') {
+            kind === 'ensure' || kind === 'http' || kind === 'defs' || kind === 'write' ||
+            kind === 'wake' || kind === 'hibernate' || kind === 'wipe') {
           const r = await kCall(extra.msg || {k: kind}, extra.transfer);
-          if (r.k === 'done') return {ok: true, result: r};
+          if (r.k === 'done') {
+            if (kind === 'wake') { K.woke = true; K.hibernated = false; }
+            if (kind === 'hibernate') { K.hibernated = true; K.powered = false; K.woke = false; }
+            if (kind === 'wipe') { K.hibernated = false; K.woke = false; }
+            return {ok: true, result: r};
+          }
           if (r.k === 'killed') return {ok: false, error: 'машина остановлена по таймауту'};
           return {ok: false, error: r.error || 'машина: ' + kind + ' не ответила'};
         }
@@ -163,10 +172,11 @@
   function stop() {
     if (K.w) K.w.terminate();
     K.w = null; K.ready = null; K.slot = null;
+    K.powered = false; K.hibernated = false; K.woke = false;
     clearTimeout(K.slotTimer);
     for (const [id, cb] of K.waiting) cb({k: 'killed', id, slot: null});
     K.waiting.clear();
-    kSay('остановлена');
+    kSay('выключена');
   }
   const val = (r) => { if (!r.ok) throw new Error(r.error); return r.result; };
   W.OxMachine = Object.freeze({
@@ -183,6 +193,10 @@
       {msg: {k: 'http', method: method || 'GET', url, body, headers}}).then((r) => val(r).http),
     // Библиотека !def в /home/tos_defs.py: defs('list'|'set'|'add'|'clear', text)
     defs: (op, text) => request('defs', null, null, {msg: {k: 'defs', op: op || 'list', text}}),
+    // Гибернация: проснуться (загрузить снимок + пакеты), снять снимок, очистить /home
+    wake: () => request('wake'),
+    hibernate: () => request('hibernate'),
+    wipe: () => request('wipe'),
     // Персистентное состояние в /home/tos_state.json (IDBFS, переживает перезагрузку)
     saveState: (obj) => request('save', JSON.stringify(obj, null, 2), null, {path: 'tos_state.json'}),
     loadState: () => request('read', null, null, {msg: {k: 'read', path: 'tos_state.json'}}).then((r) => {
