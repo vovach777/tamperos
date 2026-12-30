@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         oxalpha.com — UTF-8 fix + TVP harness
 // @namespace    oxalpha
-// @version      3.6.1
+// @version      3.6.3
 // @description  Port of TamperOS 0.4.7 TVP harness with inline status bar above composer, no floating windows or fetch capture: UTF-8/SSE fix, localStorage answer source, Pyodide machine via OxMachine (IDBFS /home, ensure/packages, HTTP, reusable !def library, render bridge, DOM find/highlight/templates), fullReport, Continue stitching, DONE/Итог, session log, console commands, delivery check with report preservation on 429/limit.
 // @updateURL    https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos2/oxalpha-agent.user.js
 // @downloadURL  https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos2/oxalpha-agent.user.js
@@ -440,15 +440,45 @@
     return !!(loop.awaiting || loop.busy || siteBusy() || machineBusy());
   }
   const modelIdle = () => !busyGate() && !captchaVisible();
-  // Перед собственной отправкой сайтом: если отчёт машины готов, кладём его в поле
-  // (один отчёт при пустом вопросе, иначе «отчёт + вопрос» из поля). Никаких авто-Enter.
-  function armReadyReport() {
-    if (!manualReady() || loop.sending || captchaVisible()) return;
+  // Отправка готового отчёта: пустое поле → только отчёт, вопрос в поле → «отчёт + вопрос».
+  // Идём через submitText (setInput + один Enter через 50 мс), т.к. React-состояние поля
+  // после синхронного input-события ещё не успевает обновиться к моменту клика/Enter.
+  function sendReadyReport() {
+    if (!manualReady() || loop.sending || captchaVisible()) return false;
     const rep = api.report();
-    if (!rep) return;
+    if (!rep) return false;
     const cur = readInput().trim();
-    const combined = dedupeSend(cur ? rep + '\n\n' + cur : rep);
-    if (combined && combined !== cur) setInput(combined);
+    const payload = dedupeSend(cur ? rep + '\n\n' + cur : rep);
+    if (!payload) return false;
+    submitText(payload, {pendingReport: payload, what: cur ? 'отчёт + вопрос' : 'отчёт'}).then((m) => {
+      log('отправка отчёта: ' + m);
+      barNote(m);
+    });
+    return true;
+  }
+  // Прозрачный клик-ловец поверх .send-btn: кнопка сайта disabled при пустом поле,
+  // поэтому клик по ней не доходит до обработчиков — ловим его своим элементом.
+  function syncSendHit() {
+    const btns = Array.from(document.querySelectorAll('.send-btn'));
+    const btn = btns.find((el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; }) || btns[0] || null;
+    let hit = document.getElementById('oxa-send-hit');
+    const need = !!btn && manualReady() && !readInput().trim() && !captchaVisible() && !loop.sending;
+    if (!need) { if (hit) hit.style.display = 'none'; return; }
+    if (!hit) {
+      hit = document.createElement('button');
+      hit.id = 'oxa-send-hit'; hit.type = 'button'; hit.title = 'Отправить отчёт машины';
+      hit.addEventListener('click', (e) => {
+        e.preventDefault(); e.stopPropagation();
+        if (!sendReadyReport()) barNote('отчёт ещё не готов или отправка уже идёт');
+      });
+      (document.body || document.documentElement).appendChild(hit);
+    }
+    const r = btn.getBoundingClientRect();
+    if (!r.width || !r.height) { hit.style.display = 'none'; return; }
+    hit.style.display = 'block';
+    hit.style.left = r.left + 'px'; hit.style.top = r.top + 'px';
+    hit.style.width = r.width + 'px'; hit.style.height = r.height + 'px';
+    hit.style.borderRadius = (W.getComputedStyle ? W.getComputedStyle(btn).borderRadius : '8px') || '8px';
   }
   let siteSendBlocked = false, gateNoteAt = 0;
   function blockSiteSend() {
@@ -459,12 +489,16 @@
       if (e.type === 'keydown') {
         if (e.key !== 'Enter' || e.shiftKey || e.isComposing) return;
       } else if (!(e.target && e.target.closest && e.target.closest('.send-btn'))) return;
-      if (!busyGate()) { armReadyReport(); return; }   // разрешено: отправка идёт, при готовом отчёте он подставляется
-      e.preventDefault(); e.stopPropagation();
-      if (Date.now() - gateNoteAt > 1500) {
-        gateNoteAt = Date.now();
-        barNote(loop.sending ? 'отправка уже идёт' : 'машина/модель занята: отправка заблокирована');
+      if (busyGate()) {
+        e.preventDefault(); e.stopPropagation();
+        if (Date.now() - gateNoteAt > 1500) {
+          gateNoteAt = Date.now();
+          barNote(loop.sending ? 'отправка уже идёт' : 'машина/модель занята: отправка заблокирована');
+        }
+        return;
       }
+      // Отчёт готов → отправляем сами (в т.ч. при пустом поле), иначе пропускаем сайт как есть
+      if (manualReady() && sendReadyReport()) { e.preventDefault(); e.stopPropagation(); }
     };
     document.addEventListener('keydown', gate, true);
     document.addEventListener('click', gate, true);
@@ -839,6 +873,18 @@
       const cur = !!(M.status && M.status().powered);
       if (typeof on === 'boolean' && on === cur) return Promise.resolve(cur ? 'ВМ уже включена' : 'ВМ уже выключена');
       return togglePower().then(() => (M.status && M.status().powered) ? 'ВМ включена' : 'ВМ в гибернации');
+    },
+    // Принудительное пробуждение с диагностикой (сброс воркера перед запуском)
+    vmBoot: () => {
+      const M = W.OxMachine;
+      if (!M || !M.wake) return Promise.resolve('нужна OxMachine >= 1.3.1');
+      M.stop(); vmErr = '';
+      return M.wake().then((r) => {
+        const st = M.status();
+        log('vmBoot: ' + JSON.stringify({wake: r, status: st}));
+        paintBar();
+        return {wake: r, status: st};
+      });
     }
   });
   W.__oxalphaAgent = api;
@@ -877,22 +923,27 @@
     '#oxa-render .body{overflow:auto;white-space:pre-wrap;word-break:break-word;margin:0}' +
     '#oxa-render img{max-width:100%;max-height:260px;object-fit:contain}' +
     '.ox-dom-hit{outline:2px solid #3b9c6b!important;outline-offset:2px;background:rgba(59,156,107,.12)!important}' +
-    '#oxa-bar .pwr{display:inline-flex;align-items:center;gap:6px;min-width:78px;height:24px;padding:0 7px 0 3px;' +
-    'border:1px solid #3b4255;border-radius:999px;background:#232936;color:#9fb0cc;' +
-    'font:11px/1 ui-monospace,Consolas,monospace;cursor:pointer;transition:background .2s,border-color .2s,color .2s}' +
-    '#oxa-bar .pwr .knob{width:16px;height:16px;border-radius:50%;background:#64748b;transition:transform .2s,background .2s;box-shadow:0 0 0 1px rgba(0,0,0,.3)}' +
-    '#oxa-bar .pwr[aria-checked="true"]{background:#12392b;border-color:#3b9c6b;color:#9ff0c8}' +
-    '#oxa-bar .pwr[aria-checked="true"] .knob{background:#3b9c6b;transform:translateX(3px);box-shadow:0 0 8px #3b9c6b}' +
-    '#oxa-bar .pwr.busy{opacity:.6;cursor:wait}' +
-    '#oxa-bar .pwr-confirm{border-color:#c44!important;color:#ffb4b4!important;background:#3a1a1a!important}' +
+    '#oxa-bar .pwr[aria-checked="false"]:not(.busy){border-color:#5a6478;background:#20242e;color:#9fb0cc}' +
+    '#oxa-bar .pwr.busy{opacity:.75;cursor:wait;border-color:#c98b32!important;background:#332814!important;color:#ffd79a!important}' +
+    '#oxa-bar .pwr.busy .knob{background:#c98b32!important;animation:oxa-pulse 1s infinite}' +
+    '#oxa-bar .pwr-err, #oxa-bar .pwr-err[aria-checked="false"]{border-color:#c44!important;background:#3a1a1a!important;color:#ffb4b4!important}' +
+    '#oxa-bar .pwr-err .knob{background:#c44!important}' +
+    '@keyframes oxa-pulse{0%,100%{opacity:1}50%{opacity:.35}}' +
     // Тонкая рамка вокруг кнопки отправки сайта, когда ВМ включена: зелёная = готова, янтарная = считает, красная = капча/лимит
     'html[data-oxpower="on"] .send-btn{position:relative;transition:opacity .2s}' +
     'html[data-oxpower="on"] .send-btn::after{content:"";position:absolute;inset:-2px;border-radius:inherit;' +
     'border:1px solid #3b9c6b;pointer-events:none;transition:border-color .2s,box-shadow .2s}' +
     'html[data-oxpower="on"][data-oxmach="busy"] .send-btn{opacity:.55}' +
-    'html[data-oxpower="on"][data-oxmach="busy"] .send-btn::after{border-color:#c98b32;box-shadow:0 0 7px rgba(201,139,50,.45)}' +
-    'html[data-oxpower="on"][data-oxmach="ready"] .send-btn::after{border-color:#3b9c6b;box-shadow:0 0 7px rgba(59,156,107,.45)}' +
-    'html[data-oxpower="on"][data-oxmach="blocked"] .send-btn::after{border-color:#c44;box-shadow:0 0 7px rgba(204,68,68,.45)}';
+    'html[data-oxpower="on"][data-oxmach="busy"] .send-btn::after{border-color:#c98b32;box-shadow:0 0 7px rgba(201,139,50,.45);' +
+    'animation:oxa-glow-busy 1s ease-in-out infinite}' +
+    'html[data-oxpower="on"][data-oxmach="ready"] .send-btn::after{border-color:#3b9c6b;box-shadow:0 0 7px rgba(59,156,107,.45);' +
+    'animation:oxa-glow 1.4s ease-in-out infinite}' +
+    'html[data-oxpower="on"][data-oxmach="blocked"] .send-btn::after{border-color:#c44;box-shadow:0 0 7px rgba(204,68,68,.45)}' +
+    '@keyframes oxa-glow{0%,100%{box-shadow:0 0 4px rgba(59,156,107,.35);opacity:.7}50%{box-shadow:0 0 14px rgba(59,156,107,.95);opacity:1}}' +
+    '@keyframes oxa-glow-busy{0%,100%{box-shadow:0 0 4px rgba(201,139,50,.35);opacity:.55}50%{box-shadow:0 0 12px rgba(201,139,50,.9);opacity:1}}' +
+    '#oxa-send-hit{position:fixed;display:none;z-index:2147483000;background:transparent;border:0;padding:0;margin:0;' +
+    'cursor:pointer;box-shadow:none;outline:none}' +
+    '#oxa-send-hit:hover{background:rgba(59,156,107,.08)}';
   const STATE_HINT = {
     'готов к отправке': 'Ответ готов: «Отправить» при пустом поле шлёт отчёт, при вопросе — отчёт + вопрос; пока машина считает, отправка заблокирована',
     'отправка…': 'Ответ в стадии отправки: ждём подтверждения доставки в chattest_chats',
@@ -904,7 +955,7 @@
     'капча': 'На экране проверка: ответ не отправляется',
     'ждёт': 'Ожидание ответа модели или запуска'
   };
-  let noteTimer = 0, noteUntil = 0;
+  let noteTimer = 0, noteUntil = 0, vmErr = '';
   // Задача ушла / считается: блокируем действия харнесса, чтобы не перезаписать поле и не дублировать отправку.
   // В режиме хука поле свободно для набора; блокируется только момент самой отправки.
   function uiLocked() {
@@ -927,20 +978,26 @@
   function paintBar() {
     const b = document.getElementById('oxa-bar'); if (!b) return;
     const t = stateText(), el = b.querySelector('.st'), locked = uiLocked();
+    const stM = W.OxMachine && W.OxMachine.status();
+    const on = !!(stM && stM.powered);
     if (el && Date.now() >= noteUntil) {
-      if (el.textContent !== 'состояние: ' + t) el.textContent = 'состояние: ' + t;
+      const line = 'состояние: ' + t + ' · ' + (on ? 'ВМ ВКЛ' : 'ВМ ВЫКЛ');
+      if (el.textContent !== line) el.textContent = line;
       const hint = STATE_HINT[t];
       if (hint) el.title = hint + (locked ? ' · заблокировано, пока задача выполняется (⟳ / __oxalphaAgent.unlock() снимает)' : '');
     }
     const pwr = document.getElementById('oxa-power');
     if (pwr) {
-      const on = !!(W.OxMachine && W.OxMachine.status && W.OxMachine.status().powered);
       if (pwr.getAttribute('aria-checked') !== (on ? 'true' : 'false')) pwr.setAttribute('aria-checked', on ? 'true' : 'false');
+      const busy = pwr.classList.contains('busy');
+      pwr.classList.toggle('pwr-err', !!vmErr && !busy);
       const lbl = pwr.querySelector('.pwr-lbl');
-      if (lbl) lbl.textContent = on ? 'ВМ ВКЛ' : 'ВМ ВЫКЛ';
-      pwr.title = on
-        ? 'Виртуальная машина включена: нажми, чтобы снять гибернацию и выключить (/home сохранится)'
-        : 'Виртуальная машина выключена: нажми, чтобы проснуться и загрузить персистентную гибернацию';
+      if (lbl) lbl.textContent = busy ? (on ? 'ВМ СОН…' : 'ВМ ЗАПУСК…') : (vmErr ? 'ВМ ОШИБКА' : (on ? 'ВМ ВКЛ' : 'ВМ ВЫКЛ'));
+      pwr.title = vmErr
+        ? 'Ошибка машины: ' + vmErr + ' (нажми, чтобы повторить)'
+        : on
+          ? 'Виртуальная машина включена (' + (stM.version || '?') + '): нажми, чтобы снять гибернацию и выключить (/home сохранится)'
+          : 'Виртуальная машина выключена: нажми, чтобы проснуться и загрузить персистентную гибернацию';
     }
     ['insert', 'insert-send', 'start'].forEach((a) => {
       const btn = b.querySelector('button[data-act="' + a + '"]');
@@ -957,6 +1014,7 @@
       if (root.dataset.oxmach !== mach) root.dataset.oxmach = mach;
     }
     if (b.dataset.state !== t) b.dataset.state = t;
+    syncSendHit();
   }
   function barNote(m) {
     const b = document.getElementById('oxa-bar'), el = b && b.querySelector('.st');
@@ -1076,9 +1134,14 @@
     if (!M || !M.wake || !M.hibernate) { barNote('нужна OxMachine >= 1.3.1'); return; }
     const st0 = M.status && M.status();
     if (st0 && st0.powered && /ошибка/i.test(st0.state || '')) M.stop();  // залипший ВКЛ после сбоя старта
-    if (btn) btn.classList.add('busy');
+    if (btn) {
+      btn.classList.add('busy');
+      const lbl = btn.querySelector('.pwr-lbl');
+      if (lbl) lbl.textContent = (M.status && M.status().powered) ? 'ВМ СОН…' : 'ВМ ЗАПУСК…';
+    }
     try {
       const on = !(M.status && M.status().powered);
+      vmErr = '';
       if (on) {
         const r = await M.wake();
         if (!r.ok) throw new Error(r.error);
@@ -1094,7 +1157,8 @@
         barNote('ВМ в гибернации: /home/tos_hibernate.json, пакетов ' + ((res.packages || []).length));
       }
     } catch (e) {
-      const msg = 'ВМ: ' + (e.message || e);
+      vmErr = String(e.message || e);
+      const msg = 'ВМ: ' + vmErr;
       log(msg);
       if (M.stop) M.stop();           // сбросить powered, чтобы следующий клик снова пробовал ВКЛ
       barNote(msg);
@@ -1178,6 +1242,6 @@
   if (W.OxMachine && W.OxMachine.onStatus) W.OxMachine.onStatus(paintBar);
   if (W.OxMachine && W.OxMachine.onRender) W.OxMachine.onRender(drawRender);
   if (W.OxMachine && W.OxMachine.onDom) W.OxMachine.onDom(domOp);
-  log('installed v3.6.1 (power toggle error recovery + visible errors, note persistence; auto-send=' + loop.send + ')');
+  log('installed v3.6.3 (empty-field report send via overlay/submitText + pulsing send frame; auto-send=' + loop.send + ')');
   tick();
 })();

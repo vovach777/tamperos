@@ -58,7 +58,7 @@ oxalpha.com /chat
 3. Установить **оба** скрипта с `tos2` (порядок не важен, канонический путь `/refs/heads/tos2/` без кэша ветки):
    - `https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos2/ox-machine-lib.user.js`
    - `https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos2/oxalpha-agent.user.js`
-   В шапке обоих прописаны `@updateURL` и `@downloadURL` на эти же raw-файлы, поэтому обновления приходят из git даже если скрипт когда-то был вставлен копипастой. Если версия в панели не меняется: Tampermonkey → «Управление скриптами» → «Проверить обновления» (или переустановить по raw-ссылке), затем обновить вкладку чата. Текущая версия видна в консоли: `[oxalpha-agent] installed v3.6.1` и `document.documentElement.dataset.oxagent === "3"`; либа — `v1.3.1` (`data-oxmachine="1"`, `OxMachine.status().version`). Ресурсы `worker.js` / `runner_tamperos.py` / `hxbrowser.zip` в шапке либы тоже берутся с `tos2` (`/refs/heads/tos2/...`), чтобы обновление приносило новый воркер.
+   В шапке обоих прописаны `@updateURL` и `@downloadURL` на эти же raw-файлы, поэтому обновления приходят из git даже если скрипт когда-то был вставлен копипастой. Если версия в панели не меняется: Tampermonkey → «Управление скриптами» → «Проверить обновления» (или переустановить по raw-ссылке), затем обновить вкладку чата. Текущая версия видна в консоли: `[oxalpha-agent] installed v3.6.3` и `document.documentElement.dataset.oxagent === "3"`; либа — `v1.3.1` (`data-oxmachine="1"`, `OxMachine.status().version`). Ресурсы `worker.js` / `runner_tamperos.py` / `hxbrowser.zip` в шапке либы тоже берутся с `tos2` (`/refs/heads/tos2/...`), чтобы обновление приносило новый воркер.
 4. Перезагрузить `https://oxalpha.com/chat`.
 5. Проверить консоль (F12):
    ```
@@ -224,11 +224,12 @@ __oxalphaAgent.session()                       // текущая сессия и
 | `busy` | янтарный + кнопка приглушена | машина/модель считает или отправка в полёте — Enter и клик заблокированы |
 | `blocked` | красный | капча / лимит / ошибка |
 
-Поведение гейта (`armReadyReport()` + `blockSiteSend()`):
+Поведение гейта (`sendReadyReport()` + `blockSiteSend()` + `syncSendHit()`):
 - **Пока машина или модель заняты** (`machineBusy()`, `siteBusy()`, `loop.sending`) — отправка не проходит вообще.
-- **Отчёт готов, поле пустое** — нажатие «Отправить» разрешено, перед отправкой в поле подставляется один отчёт машины.
-- **Отчёт готов, в поле твой вопрос** — отправляется одним сообщением `отчёт + "\n\n" + вопрос` (без дублей через `dedupeSend`).
+- **Отчёт готов, поле пустое** — Enter и клик по «Отправить» перехватываются и уходят через `submitText` одним отчётом. Кнопка сайта при пустом поле `disabled` и не получает клики, поэтому поверх неё появляется прозрачный клик-ловец `#oxa-send-hit` (позиционируется по `getBoundingClientRect` в `paintBar`/`tick`).
+- **Отчёт готов, в поле твой вопрос** — перехват и отправка одним сообщением `отчёт + "\n\n" + вопрос` (без дублей через `dedupeSend`).
 - **Отчёта нет, машина свободна** — твой текст уходит как обычное сообщение.
+- Рамка `ready`/`busy` пульсирует (`@keyframes oxa-glow` / `oxa-glow-busy`) — видно «светом», а не только цветом.
 
 ### Тумблер питания ВМ, гибернация и очистка (agent 3.5 / lib 1.3.0)
 
@@ -349,6 +350,6 @@ OxMachine.stop()               // остановить воркер
 
 - `ox-machine-lib.user.js` (v1.3.1) — изолированная машина (`OxMachine`: TVP, IDBFS `/home`, ensure, HTTP, defs, render, DOM, hibernate/wake/wipe, state).
 - `worker.js` — Pyodide-воркер: IDBFS `/home`, прелюда хелперов, команды `read/write/ensure/http/defs`, мосты `render` и `domreq`/`domres`.
-- `oxalpha-agent.user.js` (v3.6) — адаптер oxalpha: UTF-8 рефрейм, `localStorage`, автопреамбула + TOS2-дополнение к промпту, ТВП, инлайновая панель с тумблером ВМ, рамкой состояния и ⌫-очисткой, `#oxa-render`, `.ox-dom-hit`.
+- `oxalpha-agent.user.js` (v3.6.3) — адаптер oxalpha: UTF-8 рефрейм, `localStorage`, автопреамбула + TOS2-дополнение к промпту, ТВП, инлайновая панель с тумблером ВМ, пульсирующей рамкой состояния и ⌫-очисткой, `#oxa-render`, `.ox-dom-hit`.
 - `README-TOS2.md` — эта документация.
 - Прочие файлы (`runner_tamperos.py`, `hxbrowser/`, `test/`, `tools/`, `tamperos.user.js`) — не изменены относительно `main`.
