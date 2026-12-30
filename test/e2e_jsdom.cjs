@@ -162,6 +162,12 @@ async function tvpLoop(ok) {
   lp.querySelector('.goal').value = 'Посчитай 2**10 и проверь';
   lp.querySelector('.st0').click();
   let st = '';
+  const chipBtn = () => { const h = X.document.querySelector('.tos-chip'); return h && h.shadowRoot && h.shadowRoot.querySelector('button'); };
+  for (let i = 0; i < 120 && !chipBtn(); i++) await new Promise((r) => setTimeout(r, 500));
+  await new Promise((r) => setTimeout(r, 500));
+  const c6 = !!chipBtn() && seenByModel.length === 2 && L.tl.wait && /напомнить формат ТВП/.test(chipBtn().textContent);
+  console.log((c6 ? 'OK   ' : 'FAIL ') + `ответ без документа: в чат ничего не ушло (сообщений ${seenByModel.length}), у поля ввода заготовка «${chipBtn() ? chipBtn().textContent : '—'}»`);
+  chipBtn().click();
   for (let i = 0; i < 120 && !/DONE/.test(st); i++) { await new Promise((r) => setTimeout(r, 500)); st = L.tl.status; }
   console.log('ТВП-петля: ' + st + ' · модель получила сообщений: ' + seenByModel.length);
   const c2 = seenByModel.length === 3 && /^Ты подключена к реальной машине/.test(seenByModel[0]) && /ЦЕЛЬ: Посчитай 2\*\*10 и проверь$/.test(seenByModel[0]);
@@ -169,7 +175,7 @@ async function tvpLoop(ok) {
   const c3 = /📊 total: 2\/2/.test(seenByModel[1] || '') && /— слоты —/.test(seenByModel[1]) && /— что мост отправил —/.test(seenByModel[1]) && /источник: поток #/.test(seenByModel[1]);
   console.log((c3 ? 'OK   ' : 'FAIL ') + 'шаг: документ из потока → машина → «копировать всё» отправлен модели:\n' + (seenByModel[1] || '').split('\n').slice(0, 4).map((x) => '    ' + x).join('\n'));
   const c4 = /DONE/.test(st) && L.tl.on && L.tl.wait && /^В твоём ответе нет документа ТВП/.test(seenByModel[2] || '');
-  console.log((c4 ? 'OK   ' : 'FAIL ') + 'ответ без документа → напоминание формата модели; после DONE петля ждёт человека');
+  console.log((c4 ? 'OK   ' : 'FAIL ') + 'нажал заготовку → напоминание формата ушло модели; после DONE петля ждёт человека, заготовки нет: ' + !X.document.querySelector('.tos-chip'));
   // журнал сессии: пишется по ходу, переживает F5 (новая вкладка того же сайта читает его из IndexedDB)
   await new Promise((r) => setTimeout(r, 300));
   const F5 = tab('tlchat-f5', 'https://tlchat.example/chat', '<!doctype html><body><form><textarea></textarea></form></body>');
@@ -177,11 +183,11 @@ async function tvpLoop(ok) {
   const all = await F5.__tamperos_s.sAll();
   const se = all[0] || { events: [] }, kinds = se.events.map((e) => e.kind).join(',');
   const md = all[0] ? F5.__tamperos_s.sMd(se) : '';
-  const c5 = all.length === 1 && se.goal === 'Посчитай 2**10 и проверь' && kinds === 'sent,reply,run,reply,sent,reply,note' &&
+  const c5 = all.length === 1 && se.goal === 'Посчитай 2**10 и проверь' && kinds === 'sent,reply,run,reply,note,sent,reply,note' &&
     /^Ты подключена/.test(se.events[0].text) && /## ⚙ прогон шага 1: total: 2\/2/.test(md) && /## ← ответ модели \(поток #1\)/.test(md) && /DONE/.test(se.status);
   console.log((c5 ? 'OK   ' : 'FAIL ') + `журнал сессии после F5: ${all.length} сессия, события ${kinds}, статус «${se.status}»`);
   console.log(md.split('\n').filter((l) => /^(#|> )/.test(l)).map((l) => '    ' + l).join('\n'));
-  return ok && c0 && c1 && c2 && c3 && c4 && c5;
+  return ok && c0 && c1 && c2 && c3 && c4 && c5 && c6 && !X.document.querySelector('.tos-chip');
 }
 // Машина поднимается только по первому запросу: страница, где ничего не прогоняли, Pyodide не грузит.
 
@@ -255,6 +261,111 @@ async function tvpLimit(ok) {
 
 // ТВП-петля (0.4.0): «Начать» → стартовый промпт ТВП с целью уходит в чат → ответ потоком с документом →
 // прогон на машине → «копировать всё» уходит модели → ответ DONE → петля стоит.
+// 0.4.8: чат «по сценарию» для тестов петли. replies — строки или функции (сообщения, что модель уже видела) → текст;
+// '' — пустой ответ. На странице кнопка «Повторить» сайта: шлёт запрос ещё раз без нового сообщения.
+function scriptedChat(name, replies) {
+  const X = tab(name, `https://${name}.example/chat`, '<!doctype html><body><div class="msgs"></div><form><textarea id="in"></textarea><button type="submit" aria-label="Send">→</button></form><button class="retry">Повторить</button></body>');
+  X.__TAMPEROS_TEST__ = true; X.TextDecoder = TextDecoder;
+  let turn = 0; const seen = [];
+  X.fetch = async () => {
+    const r = replies[Math.min(turn, replies.length - 1)]; turn++;
+    const text = typeof r === 'function' ? r(seen) : r;
+    const enc = new TextEncoder();
+    const body = new ReadableStream({ async start(ctl) {
+      for (let i = 0; i < text.length; i += 20) { ctl.enqueue(enc.encode('data: ' + JSON.stringify({ choices: [{ delta: { content: text.slice(i, i + 20) } }] }) + '\n\n')); await new Promise((q) => setTimeout(q, 3)); }
+      ctl.enqueue(enc.encode('data: [DONE]\n\n')); ctl.close();
+    } });
+    return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  };
+  runUserscript(X, USER);
+  const ta = X.document.getElementById('in');
+  const answer = async () => {
+    const res = await X.fetch('/api/chat', { method: 'POST' }); const rd = res.body.getReader(); let all = '';
+    for (;;) { const { done, value } = await rd.read(); if (done) break; all += new TextDecoder().decode(value); }
+    const a = X.document.createElement('div'); a.className = 'msg msg-assistant'; a.textContent = all; X.document.querySelector('.msgs').appendChild(a);
+  };
+  X.document.querySelector('form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const t = ta.value; ta.value = ''; seen.push(t);
+    const u = X.document.createElement('div'); u.className = 'msg msg-user'; u.textContent = t; X.document.querySelector('.msgs').appendChild(u);
+    await answer();
+  });
+  X.document.querySelector('.retry').addEventListener('click', () => { seen.push('(повтор сайта)'); answer(); });
+  const wait = async (cond, n = 100) => { for (let i = 0; i < n && !cond(); i++) await new Promise((q) => setTimeout(q, 300)); return cond(); };
+  const say = (t) => { ta.value = t; X.document.querySelector('button[type=submit]').click(); };
+  return { X, L: X.__tamperos_tl, ta, seen, wait, say, turns: () => turn };
+}
+
+// 0.4.8: ручная отправка (харнесс только подставляет в поле): шагов не считает, паузы по лимиту нет,
+// прогон сразу по концу ответа.
+async function tvpManual(ok) {
+  const C = scriptedChat('tlman', ['```tvp\n!table: m\n| 1 | `!?1 == 1` |\n```', '```tvp\n!table: m2\n| 1 | `!?2 == 2` |\n```', 'DONE']);
+  const { L, ta, seen, wait } = C;
+  L.tl.send = false; L.tl.goal = 'ручная';
+  L.tlStart();
+  const c0 = /^Ты подключена/.test(ta.value) && seen.length === 0;
+  C.X.document.querySelector('button[type=submit]').click();            // отправляешь сам
+  L.tl.steps = L.TLC.max - 1;
+  await wait(() => /📊/.test(ta.value));
+  const c1 = /📊 total: 1\/1/.test(ta.value) && !L.tl.limit && !L.tl.hold && L.tl.steps === 0 && seen.length === 1;
+  C.X.document.querySelector('button[type=submit]').click();
+  await wait(() => /\[m2\]/.test(ta.value));
+  const c2 = /\[m2\]/.test(ta.value) && !L.tl.limit && L.tl.total === 2 && /ручная отправка/.test(C.X.__tamperos.diagText());
+  console.log((c0 && c1 && c2 ? 'OK   ' : 'FAIL ') + `ручная отправка: промпт и результаты только в поле, автосчёт ${L.tl.steps}, паузы нет, шагов всего ${L.tl.total}`);
+  return ok && c0 && c1 && c2;
+}
+
+// 0.4.8: петля как у hx — повтор документа не гоняется, твоё сообщение сбрасывает счёт, пустой ответ → пауза и
+// «Повторить» сайта, лимит автошагов → пауза с отсчётом и дальше сама, лимит на цель → ждёт тебя, Esc — стоп.
+async function tvpHxLogic(ok) {
+  const A = '```tvp\n!table: a\n| 1 | `!?1 + 1 == 2` |\n```', B = '```tvp\n!table: b\n| 1 | `!?2 + 2 == 4` |\n```', Cd = '```tvp\n!table: c\n| 1 | `!?3 + 3 == 6` |\n```';
+  const D = '```tvp\n!table: d\n| 1 | `!?4 + 4 == 8` |\n```';
+  const C = scriptedChat('tlhx', [A, A, 'Хорошо, продолжаю думать.', '', B, Cd, 'DONE\n- всё', D, 'DONE']);
+  const { L, seen, wait, X } = C;
+  L.TLC.empty = [1]; L.TLC.pause = 1;
+  L.tl.send = true; L.tl.goal = 'hx-логика';
+  L.tlStart();
+  await wait(() => seen.length >= 3);
+  const c1 = /\[a\]/.test(seen[1] || '') && /\[ПОВТОР\] Этот шаг слово в слово/.test(seen[2] || '') && /📊 total: 1\/1/.test(seen[2] || '') && L.tl.total === 1;
+  console.log((c1 ? 'OK   ' : 'FAIL ') + `тот же документ второй раз: не прогнан, модели ушёл прежний результат + [ПОВТОР] (прогонов ${L.tl.total})`);
+  await wait(() => L.tl.wait);
+  const chip = () => X.document.querySelector('.tos-chip');
+  const stepsBefore = L.tl.steps;
+  const c2 = L.tl.wait && !!chip() && seen.length === 3 && stepsBefore === 2;
+  console.log((c2 ? 'OK   ' : 'FAIL ') + `ответ без документа: петля ждёт, заготовка у поля, в чат ничего (автошагов ${stepsBefore})`);
+  C.say('Попробуй посчитать 2+2');                         // слово человека: счёт с нуля, заготовка ушла
+  await wait(() => L.tl.hold);
+  const c3 = L.tl.steps === 0 && !chip() && !!L.tl.hold && /пусто/.test(L.tl.status);
+  console.log((c3 ? 'OK   ' : 'FAIL ') + `твоё сообщение сбросило счёт (${L.tl.steps}); пустой ответ → пауза: ${L.tl.status}`);
+  L.tl.steps = L.TLC.max - 1;                              // следующий шаг упрётся в лимит автошагов
+  await wait(() => seen.includes('(повтор сайта)') && L.tl.limit);
+  const c4 = seen.includes('(повтор сайта)') && L.tl.limit && !!L.tl.hold && /\[b\]/.test(C.ta.value) && /через 1 с/.test(L.tl.status);
+  console.log((c4 ? 'OK   ' : 'FAIL ') + `пауза кончилась → нажат «Повторить» сайта; ответ B прогнан, на лимите ${L.TLC.max} результат в поле, пауза: ${L.tl.status}`);
+  await wait(() => /\[b\]/.test(seen[seen.length - 1] || '') || seen.some((x) => /\[b\]/.test(x)));
+  const c5 = seen.some((x) => /\[b\]/.test(x)) && !L.tl.limit && L.tl.steps <= 1;
+  console.log((c5 ? 'OK   ' : 'FAIL ') + 'через 1 с петля сама отправила результат и пошла дальше');
+  await wait(() => /DONE/.test(L.tl.status));
+  // лимит на цель: ждёт тебя, без отсчёта
+  L.TLC.goalMax = 1; L.tl.goalSteps = 0;
+  C.say('и ещё раз 3+3');
+  await wait(() => L.tl.limit);
+  const c6 = L.tl.limit && !L.tl.hold && /шагов на эту цель/.test(L.tl.status);
+  console.log((c6 ? 'OK   ' : 'FAIL ') + 'лимит на цель: результат в поле, ждёт тебя без отсчёта: ' + L.tl.status);
+  X.document.dispatchEvent(new X.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  const c7 = !L.tl.on && /Esc/.test(L.tl.status);
+  console.log((c7 ? 'OK   ' : 'FAIL ') + 'Esc остановил петлю');
+  const ses = (await X.__tamperos_s.sAll()).find((x) => x.goal === 'hx-логика');
+  const kinds = ses ? ses.events.map((e) => e.kind) : [];
+  const c8 = kinds.filter((k) => k === 'human').length === 2 && kinds.filter((k) => k === 'run').length === 4;
+  console.log((c8 ? 'OK   ' : 'FAIL ') + `журнал: слов человека ${kinds.filter((k) => k === 'human').length}, прогонов ${kinds.filter((k) => k === 'run').length}`);
+  // интерфейс машины
+  const M = X.__tamperos_k.MACH;
+  const w = await M.write('tos3/a.txt', 'привет'), r = await M.read('tos3/a.txt'), c = await M.cell('x = 40\nx + 2'), c2b = await M.cell('x + 1'), sh = await M.cmd('ls');
+  const c9 = w.ok && r.ok && r.text === 'привет' && c.ok && c.value === '42' && c2b.value === '41' && !sh.ok && M.status().backend === 'pyodide';
+  console.log((c9 ? 'OK   ' : 'FAIL ') + `интерфейс машины: write/read ${r.text}, ячейки живут (${c.value}, ${c2b.value}), cmd: ${sh.error}`);
+  return ok && c1 && c2 && c3 && c4 && c5 && c6 && c7 && c8 && c9;
+}
+
 async function tvpFinal(ok) {
   const X = tab('tlfin', 'https://tlfin.example/chat', '<!doctype html><body><div class="msgs"></div><form><textarea id="in"></textarea><button type="submit" aria-label="Send">→</button></form></body>');
   X.__TAMPEROS_TEST__ = true; X.TextDecoder = TextDecoder;
@@ -289,12 +400,15 @@ async function tvpFinal(ok) {
   let st = '';
   for (let i = 0; i < 60 && !/похоже на итог/.test(st); i++) { await new Promise((r) => setTimeout(r, 500)); st = L.tl.status; }
   await new Promise((r) => setTimeout(r, 400));
-  const finBtn = lp.querySelector('.fin');
-  const c1 = /похоже на итог/.test(st) && seenByModel.length === 1 && finBtn && !finBtn.hidden;
-  console.log((c1 ? 'OK   ' : 'FAIL ') + `итог без DONE: напоминание модели не ушло (сообщений ${seenByModel.length}), в окне вопрос: ${st}`);
-  finBtn.click();
-  const c2 = L.tl.wait && /закончено тобой/.test(L.tl.status) && seenByModel.length === 1;
-  console.log((c2 ? 'OK   ' : 'FAIL ') + '«закончить» останавливает петлю: ' + L.tl.status);
+  const chip = X.document.querySelector('.tos-chip');
+  const c1 = /похоже на итог/.test(st) && seenByModel.length === 1 && !!chip && L.tl.wait && !ta.value;
+  console.log((c1 ? 'OK   ' : 'FAIL ') + `итог без DONE: в чат и в поле ничего (сообщений ${seenByModel.length}), заготовка у поля, петля ждёт: ${st}`);
+  // это мог быть мой разговор с моделью вне харнеса: пишу сам — заготовка исчезает, это слово человека
+  ta.value = 'спасибо, понятно'; X.document.querySelector('button[type=submit]').click();
+  await new Promise((r) => setTimeout(r, 1500));
+  const ses = (await X.__tamperos_s.sAll()).find((x) => x.goal === 'Узнай, как устроена машина');
+  const c2 = seenByModel.length === 2 && seenByModel[1] === 'спасибо, понятно' && ses && ses.events.some((e) => e.kind === 'human' && /спасибо/.test(e.text));
+  console.log((c2 ? 'OK   ' : 'FAIL ') + `сам написал в чат: заготовка исчезла, в журнале слово человека (сообщений ${seenByModel.length}, заготовка ${!!X.document.querySelector('.tos-chip')}, события ${ses ? ses.events.map((e) => e.kind).join(',') : '-'})`);
   return ok && c1 && c2;
 }
 // 0.4.1: свои селекторы для сайта. Сайт с нестандартной разметкой: поле — div contenteditable="plaintext-only",
@@ -596,6 +710,8 @@ async function lossySite(ok) {
       ok = (await tvpLoop(ok));
       ok = (await tvpFinal(ok));
       ok = (await tvpLimit(ok));
+      ok = (await tvpManual(ok));
+      ok = (await tvpHxLogic(ok));
       ok = (await tvpCont(ok));
       ok = (await lazyKernel(ok));
       ok = (await siteSelectors(ok));
