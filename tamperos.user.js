@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ТамперОС
 // @namespace    tamperos
-// @version      0.5.0
+// @version      0.5.1
 // @description  Харнесс в браузере: своя машина (Pyodide) прямо на странице чата; находит ТВП в ответах, гоняет и петлёй отдаёт результат модели.
 // @match        *://*/*
 // @noframes
@@ -372,7 +372,7 @@
     // ---------- машина vos.js (tos3): sh из BusyBox и tcc в WebAssembly, свой воркер на странице ----------
     // Выключена по умолчанию (меню «ТамперОС: машина vos.js…»), пока её не проверили на живых сайтах. Файлы vos.js —
     // с jsDelivr по закреплённому коммиту (тот же хост, что у Pyodide). Её файлы живут в памяти воркера: F5 их стирает.
-    const VOS_BASE = 'https://cdn.jsdelivr.net/gh/vovach777/vos.js@a481102/';
+    const VOS_BASE = 'https://cdn.jsdelivr.net/gh/vovach777/vos.js@c83b14c/';
     const VOS_TIMEOUT = 60;
     const V = {w: null, ready: null, seq: 0, waiting: new Map(), state: 'не запущена', err: '', boots: 0, on: !!GM_getValue('tos.vos', false)};
     GM_registerMenuCommand(`ТамперОС: машина vos.js (sh, tcc) — ${V.on ? 'вкл → выкл' : 'выкл → вкл'}`, () => {
@@ -410,12 +410,20 @@
       }).catch((e) => { V.err = e.message; vStop('ошибка: ' + e.message); throw e; });
       return V.ready;
     }
-    async function vCall(msg, transfer) {
+    // Таймаут: для ячейки сначала 0x03 (прерывание, переменные живут); не ответила за 3 с — значит, висит внутри C
+    // (например sum(range(10**12))) и держит весь воркер: тогда воркер останавливается, файлы и переменные vos.js пропадают.
+    async function vCall(msg, transfer, sec) {
       if (!V.on) return {k: 'fail', error: 'машина vos.js выключена (меню «ТамперОС: машина vos.js…»)'};
       try { await vStart(); } catch (e) { return {k: 'fail', error: e.message}; }
+      const limit = sec || VOS_TIMEOUT;
       return new Promise((resolve) => {
         const id = ++V.seq;
-        const timer = setTimeout(() => { V.waiting.delete(id); resolve({k: 'fail', error: `команда дольше ${VOS_TIMEOUT} с: машина vos.js остановлена, её файлы пропали`}); vStop('остановлена по таймауту'); }, VOS_TIMEOUT * 1000);
+        const kill = (what) => { V.waiting.delete(id); resolve({k: 'fail', killed: true, error: `${what}: машина vos.js остановлена, её файлы и переменные пропали`}); vStop('остановлена по таймауту'); };
+        let timer = setTimeout(() => {
+          if (msg.k !== 'cell') return kill(`команда дольше ${limit} с`);
+          V.w.postMessage({k: 'intr'});
+          timer = setTimeout(() => kill(`ячейка дольше ${limit} с и не прервалась (долгая операция внутри C)`), 3000);
+        }, limit * 1000);
         V.waiting.set(id, (m) => { clearTimeout(timer); resolve(m); });
         V.w.postMessage(Object.assign({}, msg, {id}), transfer || []);
       });
@@ -440,6 +448,15 @@
       async cmd(line) {
         const r = await vCall({k: 'cmd', line: String(line)});
         return r.k === 'done' ? {ok: true, out: r.out, err: r.err, code: r.code, ms: r.ms} : {ok: false, error: r.error};
+      },
+      // Ячейки Python в vos.js (CPython 3.12.8 от clang): переменные живут между ячейками, stdout/stderr отдельно,
+      // sh() внутри ячейки видит те же файлы, что cmd(). done: ok | error | interrupted. Ячейки Pyodide (cell) — как были.
+      vos: {
+        async cell(code, opt) {
+          const r = await vCall({k: 'cell', code: String(code)}, null, opt && opt.timeout);
+          return r.k === 'done' ? {ok: r.done === 'ok', done: r.done, value: r.value, out: r.out, err: r.err, ms: r.ms} : {ok: false, done: 'error', error: r.error, killed: !!r.killed};
+        },
+        cmd: (line) => MACH.cmd(line),
       },
       async write(path, text) { const r = await request('save', text, null, {path}); return r.ok ? {ok: true, path: '/home/' + String(path).replace(/^\/+/, '')} : r; },
       async read(path) {
@@ -1433,7 +1450,10 @@
           <div><textarea class="code" rows="3" style="width:100%;box-sizing:border-box">import sys, os
 print(sys.version)
 os.listdir('.')</textarea><button class="run">выполнить Python</button></div><pre class="out"></pre>
-          <div class="vos"><input class="sh" style="width:70%" value="tcc hello.c -o hello && ./hello" placeholder="команда sh (машина vos.js)"> <button class="shr">выполнить в sh</button></div><pre class="sho"></pre><div class="ms"></div>`;
+          <div class="vos"><input class="sh" style="width:70%" value="tcc hello.c -o hello && ./hello" placeholder="команда sh (машина vos.js)"> <button class="shr">выполнить в sh</button>
+          <textarea class="vpy" rows="3" style="width:100%;box-sizing:border-box">import sys
+print(sys.version)
+sh("ls -l")</textarea><button class="vpr">выполнить в Python vos.js</button></div><pre class="sho"></pre><div class="ms"></div>`;
         const $ = (c) => box.querySelector(c), say = (t) => { $('.ms').textContent = t; };
         $('.up').onclick = () => kStart().then(() => mFiles(box)).catch((e) => say('💥 ' + e.message));
         $('.rs').onclick = () => { if (K.w) K.w.terminate(); K.w = null; K.ready = null; for (const [id, cb] of K.waiting) cb({k: 'fail', id, error: 'перезапуск'}); K.waiting.clear(); kStart().then(() => mFiles(box)).catch((e) => say('💥 ' + e.message)); };
@@ -1462,6 +1482,12 @@ os.listdir('.')</textarea><button class="run">выполнить Python</button>
           await vCall({k: 'write', path: 'hello.c', data: new TextEncoder().encode('#include <stdio.h>\nint main(void) { printf("Hello from tcc in this page\\n"); return 0; }\n').buffer}).catch(() => {});
           const r = await MACH.cmd($('.sh').value);
           $('.sho').textContent = r.ok ? `${r.out}${r.err ? '[stderr]\n' + r.err : ''}[код ${r.code}, ${r.ms} мс]` : '💥 ' + r.error;
+        };
+        $('.vpr').onclick = async () => {
+          if (!V.on) { $('.sho').textContent = 'машина vos.js выключена: меню «ТамперОС: машина vos.js…»'; return; }
+          $('.sho').textContent = 'выполняю… (первый раз vos.js качает Python, около 9 МБ)';
+          const r = await MACH.vos.cell($('.vpy').value);
+          $('.sho').textContent = r.error ? '💥 ' + r.error : `${r.out}${r.err ? '[stderr]\n' + r.err : ''}${r.value != null ? '→ ' + r.value + '\n' : ''}[${r.done}, ${r.ms} мс]`;
         };
         $('.run').onclick = async () => {
           const r = await kCall({k: 'py', code: $('.code').value});

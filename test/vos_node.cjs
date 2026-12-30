@@ -1,5 +1,5 @@
 // Машина vos.js (vosworker.js) в node: настоящий воркер в worker_threads, файлы vos.js с диска вместо jsDelivr.
-//   VOS_DIR=<клон vovach777/vos.js на a481102> node test/vos_node.cjs
+//   VOS_DIR=<клон vovach777/vos.js на c83b14c> node test/vos_node.cjs
 'use strict';
 const path = require('path'), fs = require('fs');
 const { Worker, isMainThread, parentPort, workerData } = require('worker_threads');
@@ -40,6 +40,24 @@ if (!isMainThread) {
     t('stdin пустой, cat не висит: код ' + g.code, g.code === 0 && g.out === '');
     const h = await call({ k: 'read', path: '../etc/passwd' });
     t('путь с .. не пускает: ' + h.error, h.k === 'fail');
+    // ячейки Python: ядро живёт, переменные между ячейками, потоки отдельно, sh() видит те же файлы, 0x03 прерывает
+    let t0 = Date.now();
+    const p1 = await call({ k: 'cell', code: 'x = 41' });
+    t(`python3 поднялся и выполнил ячейку: ${p1.done}, ${Date.now() - t0} мс`, p1.done === 'ok');
+    const p2 = await call({ k: 'cell', code: 'x += 1\nx' });
+    t('переменные живут: ' + p2.value + `, ${p2.ms} мс`, p2.done === 'ok' && p2.value === '42');
+    const p3 = await call({ k: 'cell', code: 'import sys\nprint("в out"); print("в err", file=sys.stderr)' });
+    t('stdout и stderr отдельно: ' + JSON.stringify([p3.out, p3.err]), p3.out === 'в out\n' && p3.err === 'в err\n');
+    const p4 = await call({ k: 'cell', code: '1/0' });
+    t('ошибка: ' + p4.done + ', ' + JSON.stringify(p4.err.split('\n').slice(-2)), p4.done === 'error' && /ZeroDivisionError/.test(p4.err));
+    const p5 = await call({ k: 'cell', code: 'rc = sh("./x; ls x.c")\nrc' });
+    t('sh() из ячейки видит файлы команд и tcc-программу: ' + JSON.stringify(p5.out) + ' rc=' + p5.value, p5.out === '55\nx.c\n' && p5.value === '0');
+    const pend = call({ k: 'cell', code: 'while True: pass' });
+    setTimeout(() => w.postMessage({ k: 'intr', id: 9999 }), 500);
+    const p6 = await pend;
+    t('0x03 прервал бесконечный цикл: ' + p6.done, p6.done === 'interrupted');
+    const p7 = await call({ k: 'cell', code: 'x' });
+    t('после прерывания ядро живо: x = ' + p7.value, p7.value === '42');
     console.log(ok ? 'VOS OK' : 'VOS FAIL');
     process.exit(ok ? 0 : 1);
   })();

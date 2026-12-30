@@ -399,7 +399,16 @@ async function vosMachine(ok) {
   const d = Y.__tamperos.diagText();
   const c3 = /vos\.js \(sh, tcc\): готова/.test(d);
   console.log((c3 ? 'OK   ' : 'FAIL ') + 'диагностика: ' + (d.split('\n').find((l) => /^vos\.js/.test(l)) || '—'));
-  return ok && c1 && c2 && c3;
+  // ячейки Python vos.js: переменные живут, sh() видит файлы cmd(), таймаут: 0x03, а если висит внутри C — стоп воркера
+  const p1 = await M.vos.cell('y = 6 * 7'), p2 = await M.vos.cell('print(y); sh("./t")\ny + 1');
+  const p3 = await M.vos.cell('while True: pass', { timeout: 1 }), p4 = await M.vos.cell('y');
+  const c4 = p1.ok && p2.ok && p2.out === '42\n42\n' && p2.value === '43' && p3.done === 'interrupted' && p4.value === '42';
+  console.log((c4 ? 'OK   ' : 'FAIL ') + `ячейки Python vos.js: ${JSON.stringify(p2.out)} → ${p2.value}; бесконечный цикл по таймауту: ${p3.done}; потом y = ${p4.value}`);
+  const p5 = await M.vos.cell('sum(range(10**13))', { timeout: 1 });
+  const p6 = await M.vos.cell('"y" in dir()');
+  const c5 = !p5.ok && p5.killed && /не прервалась/.test(p5.error) && p6.ok && p6.value === 'False';
+  console.log((c5 ? 'OK   ' : 'FAIL ') + `ячейка висит внутри C: ${p5.error}; новая машина, переменных нет: ${p6.value}`);
+  return ok && c1 && c2 && c3 && c4 && c5;
 }
 
 // tos3, режим «подставка» (по образцу tos2): петля сама ничего не отправляет. «Начать» — стартовый промпт ждёт твоего
