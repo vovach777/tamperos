@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         oxalpha.com — UTF-8 fix + TVP harness
 // @namespace    oxalpha
-// @version      2.8.4
+// @version      2.8.5
 // @description  Port of TamperOS 0.4.7 TVP harness with inline status bar above composer, no floating windows or fetch capture: UTF-8/SSE fix, localStorage answer source, Pyodide machine via OxMachine, fullReport, Continue stitching, DONE/Итог, session log, console commands, delivery check with report preservation on 429/limit.
 // @updateURL    https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos2/oxalpha-agent.user.js
 // @downloadURL  https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos2/oxalpha-agent.user.js
@@ -91,16 +91,17 @@
   function pressSend(ta) {
     if (!ta) return false;
     ta.focus();
-    ta.dispatchEvent(new W.KeyboardEvent('keydown', {key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true}));
-    const btn = document.querySelector('.send-btn:not([disabled])');
-    if (btn && ta.value === readInput()) btn.click();
-    return true;
+    // Сайт ловит Enter сам (onKeyDown → preventDefault() → send). Дополнительный клик по
+    // .send-btn до React-ререндера давал ДВЕ одинаковые отправки и два ответа модели.
+    const ev = new W.KeyboardEvent('keydown', {key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true});
+    ta.dispatchEvent(ev);
+    return ev.defaultPrevented;
   }
   function paste(text, send) {
     if (!text) return false;                 // никогда не чистить поле и не жать Enter на пустом
     const ta = setInput(text);
     if (!ta) return false;
-    if (send) setTimeout(() => pressSend(ta), 50);
+    if (send) setTimeout(() => { if (!pressSend(ta)) log('Enter не перехвачен сайтом: доставка не подтверждена'); }, 50);
     return true;
   }
   const label = (e) => String((e.getAttribute('aria-label') || '') + ' ' + (e.getAttribute('title') || '') + ' ' + (e.textContent || '')).trim();
@@ -319,10 +320,12 @@
   // Побеждает ошибка: при 429 сайт добавляет и наше сообщение, и assistant{error:true,limitExhausted:true}.
   function watchDelivery(sentText, before, opts) {
     const head = String(sentText || '').slice(0, 120);
+    const base = (before && Array.isArray(before.msgs)) ? before.msgs.length : 0;
+    const started = Date.now();
     return new Promise((resolve) => {
       const check = () => {
         const c = chatState();
-        const tail = c ? (c.id === before.id ? c.msgs.slice(before.len) : c.msgs) : [];
+        const tail = c ? (c.id === before.id ? c.msgs.slice(base) : c.msgs) : [];
         const em = tail.filter((m) => m && m.role === 'assistant' && m.error).pop();
         if (em) {
           const msg = handleTransportError(em);
@@ -669,6 +672,6 @@
   const ui = () => { try { attachBar(); } catch (e) { log('UI: ' + e); } };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', ui, {once: true}); else ui();
   if (W.OxMachine && W.OxMachine.onStatus) W.OxMachine.onStatus(paintBar);
-  log('installed v2.8.4 (ready-for-send state + delivery check, no floating windows, auto-send=' + loop.send + ')');
+  log('installed v2.8.5 (single Enter dispatch, no double send, ready-for-send state, auto-send=' + loop.send + ')');
   tick();
 })();
