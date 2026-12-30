@@ -21,7 +21,7 @@ function gmFor(tabName, win) {
     GM_deleteValue: (k) => { const o = store.get(k); store.delete(k); fire(k, o, undefined); },
     GM_addValueChangeListener: (k, cb) => { const id = ++lid; listeners.set(id, { key: k, cb, tab: tabName }); return id; },
     GM_removeValueChangeListener: (id) => listeners.delete(id),
-    GM_getResourceText: (n) => fs.readFileSync(path.join(machineDir, { worker: 'worker.js', runner: 'runner_tamperos.py' }[n]), 'utf8'),
+    GM_getResourceText: (n) => fs.readFileSync(path.join(machineDir, { worker: 'worker.js', runner: 'runner_tamperos.py', vosworker: 'vosworker.js' }[n]), 'utf8'),
     GM_getResourceURL: () => null,                   // hxbrowser.zip воркер возьмёт сам (fetch в node_worker_shim)
     GM_registerMenuCommand: () => {},
     GM_setClipboard: (t) => { if (win && win.__clipSink) win.__clipSink(t); },
@@ -49,17 +49,28 @@ function tab(name, url, html) {
   w.postMessage = (data, origin) => setTimeout(() => w.dispatchEvent(new w.MessageEvent('message', { data, origin: w.location.origin, source: w })), 0);
   w.alert = (s) => console.log(`[${name}] alert: ${s}`); w.prompt = () => null;
   w.indexedDB = globalThis.indexedDB;
-  w.URL.createObjectURL = () => 'blob:tamperos-test'; w.URL.revokeObjectURL = () => {};
+  const blobs = new Map(); let nb = 0;
+  w.URL.createObjectURL = (b) => { const id = 'blob:tamperos-test-' + (++nb); blobs.set(id, b); return id; }; w.URL.revokeObjectURL = () => {};
   w.__workers = 0;
+  // воркер по тексту blob: машина vos.js (vosworker.js, файлы vos.js с диска, test/vos_node.cjs) или Pyodide (worker.js)
   w.Worker = class {
-    constructor() {
+    constructor(url) {
       w.__workers++;
-      this.w = new NodeWorker(path.join(here, 'node_worker_shim.cjs'), { workerData: { machineDir } });
-      this.w.on('message', (d) => this.onmessage && this.onmessage({ data: d }));
-      this.w.on('error', (e) => this.onerror && this.onerror(e));
+      this.q = [];
+      const b = blobs.get(url);
+      (b && b.text ? b.text() : Promise.resolve('')).then((src) => {
+        if (this.dead) return;
+        const vos = /Машина vos\.js для ТамперОС/.test(src);
+        this.w = vos ? new NodeWorker(path.join(here, 'vos_node.cjs'), { workerData: { dir: process.env.VOS_DIR || '/home/claude/vos.js' } })
+          : new NodeWorker(path.join(here, 'node_worker_shim.cjs'), { workerData: { machineDir } });
+        this.w.on('message', (d) => this.onmessage && this.onmessage({ data: d }));
+        this.w.on('error', (e) => this.onerror && this.onerror(e));
+        for (const [m, t] of this.q) this.w.postMessage(m, t);
+        this.q = null;
+      });
     }
-    postMessage(m, t) { this.w.postMessage(m, t); }
-    terminate() { this.w.terminate(); }
+    postMessage(m, t) { if (this.w) this.w.postMessage(m, t); else this.q.push([m, t]); }
+    terminate() { this.dead = true; if (this.w) this.w.terminate(); }
   };
   return w;
 }
@@ -364,6 +375,30 @@ async function tvpHxLogic(ok) {
   const c9 = w.ok && r.ok && r.text === 'привет' && c.ok && c.value === '42' && c2b.value === '41' && !sh.ok && M.status().backend === 'pyodide';
   console.log((c9 ? 'OK   ' : 'FAIL ') + `интерфейс машины: write/read ${r.text}, ячейки живут (${c.value}, ${c2b.value}), cmd: ${sh.error}`);
   return ok && c1 && c2 && c3 && c4 && c5 && c6 && c7 && c8 && c9;
+}
+
+// tos3: машина vos.js за выключателем. Выключена — команды отвечают, что выключена, воркер не поднимается.
+// Включена — sh из BusyBox и tcc в своём воркере на странице: stdout, stderr и код отдельно, файлы между командами.
+async function vosMachine(ok) {
+  const X = tab('vosm', 'https://vosm.example/chat', '<!doctype html><body><form><textarea></textarea></form></body>');
+  X.__TAMPEROS_TEST__ = true;
+  runUserscript(X, USER);
+  const M0 = X.__tamperos_k.MACH, off = await M0.cmd('echo hi');
+  const c1 = !off.ok && /выключена/.test(off.error) && X.__workers === 0;
+  console.log((c1 ? 'OK   ' : 'FAIL ') + 'vos.js выключена по умолчанию: ' + off.error + `, воркеров ${X.__workers}`);
+  const Y = tab('vosm2', 'https://vosm2.example/chat', '<!doctype html><body><form><textarea></textarea></form></body>');
+  Y.__TAMPEROS_TEST__ = true; Y.GM_setValue('tos.vos', true);
+  runUserscript(Y, USER);
+  const M = Y.__tamperos_k.MACH;
+  const a = await M.cmd('echo hi; echo err >&2; exit 2');
+  const b = await M.cmd("cat > t.c <<'E'\n#include <stdio.h>\nint main(void) { printf(\"%d\\n\", 6 * 7); return 0; }\nE\ntcc t.c -o t && ./t");
+  const c = await M.cmd('ls');
+  const c2 = a.ok && a.out === 'hi\n' && a.err === 'err\n' && a.code === 2 && b.ok && b.out === '42\n' && b.code === 0 && /t\.c/.test(c.out) && /pyodide \+ vos\.js/.test(M.status().backend);
+  console.log((c2 ? 'OK   ' : 'FAIL ') + `vos.js включена: echo ${JSON.stringify(a.out)}/${JSON.stringify(a.err)}/${a.code}, tcc → ${JSON.stringify(b.out)} (${b.ms} мс), ls ${JSON.stringify(c.out)}${b.ok ? '' : ' ' + b.error} ${b.err || ''}`);
+  const d = Y.__tamperos.diagText();
+  const c3 = /vos\.js \(sh, tcc\): готова/.test(d);
+  console.log((c3 ? 'OK   ' : 'FAIL ') + 'диагностика: ' + (d.split('\n').find((l) => /^vos\.js/.test(l)) || '—'));
+  return ok && c1 && c2 && c3;
 }
 
 async function tvpFinal(ok) {
@@ -712,6 +747,7 @@ async function lossySite(ok) {
       ok = (await tvpLimit(ok));
       ok = (await tvpManual(ok));
       ok = (await tvpHxLogic(ok));
+      ok = (await vosMachine(ok));
       ok = (await tvpCont(ok));
       ok = (await lazyKernel(ok));
       ok = (await siteSelectors(ok));
