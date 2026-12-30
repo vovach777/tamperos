@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         oxalpha.com — UTF-8 fix + TVP harness
 // @namespace    oxalpha
-// @version      3.3
+// @version      3.4
 // @description  Port of TamperOS 0.4.7 TVP harness with inline status bar above composer, no floating windows or fetch capture: UTF-8/SSE fix, localStorage answer source, Pyodide machine via OxMachine (IDBFS /home, ensure/packages, HTTP, reusable !def library, render bridge, DOM find/highlight/templates), fullReport, Continue stitching, DONE/Итог, session log, console commands, delivery check with report preservation on 429/limit.
 // @updateURL    https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos2/oxalpha-agent.user.js
 // @downloadURL  https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos2/oxalpha-agent.user.js
@@ -194,6 +194,17 @@
     'ФОРМАТ: весь документ одним блоком кода; !init: ключ=значение; !def имя() без двоеточия; !table: имя перед таблицей; ' +
     'слот в ячейке — `!выражение` или `!?проверка`; | внутри слота пиши как \\|; доступны js и await.\n' +
     'ПРАВИЛА: не выдумывай результаты; один документ на ответ; DONE и итог когда цель достигнута.\n\nЦЕЛЬ: ' + goal;
+  // Дополнение к TL_PROMPT: реальная среда OxMachine 1.2 (Pyodide, без шелла, новые хелперы).
+  const TOS2_PROMPT_ADDON =
+    '\n\nПОДКЛЮЧЕНИЕ К МАШИНЕ TOS2 (OxMachine 1.2):\n' +
+    '- Среда: Pyodide (Python 3.12, wasm32) в браузере. Процессов и шелла нет: subprocess/os.system дают OSError 138; ' +
+    'пример try_sh() с subprocess из базового промпта игнорируй. ' +
+    'Работают чистый Python, модуль js, await, файлы в /home (cwd=/home, сохраняются в IndexedDB и переживают перезагрузку).\n' +
+    '- В любом документе уже доступны: await ensure("numpy","pandas") / ensure("plot") / ensure("date"); ' +
+    'await get(url) / await post(url, json); render(text, title), await render_plot(title); ' +
+    'await dom_find(selector), await dom_fill(selector, value), await dom_templates({ключ: значение}), await dom_clear().\n' +
+    '- Библиотека повторно используемых !def лежит в /home/tos_defs.py и подставляется автоматически; ' +
+    'не переопределяй её без нужды. Не вызывай /api/chat из слотов: к модели обращаемся только сообщением чата.\n';
   let promptTpl = null;
   async function buildPrompt(goal) {
     if (!promptTpl) {
@@ -205,9 +216,13 @@
         promptTpl = src.slice(a, b + 1);
       } catch (e) { log('TL_PROMPT из git не взят, встроенный: ' + e); promptTpl = null; }
     }
-    if (!promptTpl) return FALLBACK_PROMPT(goal);
-    try { return new Function('goal', 'return ' + promptTpl)(goal); }
-    catch (e) { return FALLBACK_PROMPT(goal); }
+    let base;
+    if (!promptTpl) base = FALLBACK_PROMPT(goal);
+    else {
+      try { base = new Function('goal', 'return ' + promptTpl)(goal); }
+      catch (e) { base = FALLBACK_PROMPT(goal); }
+    }
+    return base + TOS2_PROMPT_ADDON;
   }
   // start(task, immediately=false): цель = task || поле ввода || «исследуй окружение и дай отчёт».
   // immediately === true → промпт вставляется И сразу отправляется; иначе только вставляется.
@@ -229,8 +244,62 @@
         onDelivered: () => { loop.awaiting = true; sStatus('стартовый промпт доставлен, жду ответ'); }
       });
     }
+    markPreamble();
     log(`start: цель «${goal}», ${prompt.length} симв., immediately=${immediately === true}, вставка=${ok}`);
     return {ok, goal, prompt, sent: immediately === true};
+  }
+
+  //---- 4b. Автоподстановка инструкций перед первым сообщением пользователя в чате ----
+  // Пользователь может просто набрать вопрос и нажать Enter: правила ТВП + дополнение TOS2
+  // подставляются перед его текстом одним сообщением, без ручного вызова start().
+  const PREAMBLE_MARK = 'Ты подключена к реальной машине.';
+  function currentChat() {
+    const chats = (() => { try { return JSON.parse(W.localStorage.getItem('chattest_chats') || '[]'); } catch (_) { return []; } })();
+    if (!Array.isArray(chats) || !chats.length) return null;
+    return chats.slice().sort((a, b) => new Date(b.updatedAt) - new Date(a.updatedAt))[0];
+  }
+  function chatKey() {
+    const c = currentChat();
+    return String((c && (c.id || c.key || c.title)) || 'chat0').slice(0, 80);
+  }
+  function preambleSeen() {
+    const c = currentChat(), msgs = (c && c.messages) || [];
+    if (msgs.some((m) => m && m.role === 'user' && String(m.content || '').indexOf(PREAMBLE_MARK) >= 0)) return true;
+    try { return W.localStorage.getItem('oxa_preamble_' + chatKey()) === '1'; } catch (_) { return false; }
+  }
+  function markPreamble() {
+    try { W.localStorage.setItem('oxa_preamble_' + chatKey(), '1'); } catch (_) {}
+  }
+  let autoPreambleInstalled = false, preambleBusy = false;
+  function installAutoPreamble() {
+    if (autoPreambleInstalled) return;
+    autoPreambleInstalled = true;
+    const hook = (e) => {
+      if (e.__oxAgentSend || e.__oxAutoPreamble || preambleBusy) return;
+      if (e.type === 'keydown') {
+        if (e.key !== 'Enter' || e.shiftKey || e.isComposing) return;
+      } else if (!(e.target && e.target.closest && e.target.closest('.send-btn'))) return;
+      const text = readInput().trim();
+      if (!text || loop.lastReport || loop.pendingReport || loop.sending || captchaVisible() || busyGate()) return;
+      if (text.indexOf(PREAMBLE_MARK) >= 0 || preambleSeen()) { markPreamble(); return; }
+      e.preventDefault(); e.stopPropagation();
+      preambleBusy = true;
+      buildPrompt(text).then((prompt) => {
+        if (preambleSeen() || loop.lastReport || loop.sending) return;
+        // buildPrompt(text) уже заканчивается строкой «ЦЕЛЬ: <текст пользователя>» — не дублируем вопрос
+        const combined = prompt;
+        W.__oxalphaAgent.lastPrompt = prompt;
+        loop.on = true; loop.steps = 0; loop.reminds = 0;
+        markPreamble();
+        sNew(text); sLog('sent', {what: 'автопреамбула + запрос', text: combined});
+        return submitText(combined, {pendingReport: combined, what: 'инструкции + запрос'}).then((m) => {
+          log('автопреамбула: ' + combined.length + ' симв., ' + m);
+          if (/доставлено/.test(m)) sStatus('инструкции и запрос доставлены, жду ответ');
+        });
+      }).catch((err) => log('автопреамбула: ' + err)).finally(() => { preambleBusy = false; });
+    };
+    document.addEventListener('keydown', hook, true);
+    document.addEventListener('click', hook, true);
   }
 
   // ---- 5. Session log (IndexedDB tamperos/sessions, same as 0.4.7) ----
@@ -605,7 +674,7 @@
     const chats = (() => { try { return JSON.parse(W.localStorage.getItem('chattest_chats') || '[]'); } catch (_) { return []; } })();
     const last = Array.isArray(chats) ? chats.slice().sort((a, b) => new Date(b.updatedAt) - new Date(a.updatedAt))[0] : null;
     add('Последние сообщения (storage)', ((last && last.messages) || []).slice(-4).map((m) => ({role: m.role, error: !!m.error, limitExhausted: !!m.limitExhausted, len: (m.content || '').length, head: String(m.content || '').slice(0, 500)})));
-    add('Доставка', {awaiting: loop.awaiting, pendingReport: loop.pendingReport.length, lastError: loop.lastError});
+    add('Доставка', {awaiting: loop.awaiting, pendingReport: loop.pendingReport.length, lastError: loop.lastError, preambleSeen: preambleSeen(), lastPrompt: loop.lastPrompt.length});
     add('Агент / петля / машина', Object.assign({}, stats, {loop: Object.assign({}, loop, {busy: undefined}), machine: W.OxMachine ? W.OxMachine.status() : null}));
     return out.join('\n\n');
   }
@@ -936,6 +1005,7 @@
     return {ok: true, op, count: nodes.length, changed: changed.length, missing: Array.from(missing), items};
   }
   function attachBar() {
+    installAutoPreamble();
     blockSiteSend();
     if (!document.getElementById('oxa-bar-css')) {
       const style = document.createElement('style'); style.id = 'oxa-bar-css'; style.textContent = BAR_CSS;
@@ -978,6 +1048,6 @@
   if (W.OxMachine && W.OxMachine.onStatus) W.OxMachine.onStatus(paintBar);
   if (W.OxMachine && W.OxMachine.onRender) W.OxMachine.onRender(drawRender);
   if (W.OxMachine && W.OxMachine.onDom) W.OxMachine.onDom(domOp);
-  log('installed v3.3 (OxMachine 1.2.0: DOM find/highlight/fill/templates bridge, auto-send=' + loop.send + ')');
+  log('installed v3.4 (auto-preamble TL_PROMPT + TOS2 addon before first user send; auto-send=' + loop.send + ')');
   tick();
 })();
