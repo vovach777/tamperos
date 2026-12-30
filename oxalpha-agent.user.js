@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         oxalpha.com — UTF-8 fix + TVP harness
 // @namespace    oxalpha
-// @version      3.5
+// @version      3.6
 // @description  Port of TamperOS 0.4.7 TVP harness with inline status bar above composer, no floating windows or fetch capture: UTF-8/SSE fix, localStorage answer source, Pyodide machine via OxMachine (IDBFS /home, ensure/packages, HTTP, reusable !def library, render bridge, DOM find/highlight/templates), fullReport, Continue stitching, DONE/Итог, session log, console commands, delivery check with report preservation on 429/limit.
 // @updateURL    https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos2/oxalpha-agent.user.js
 // @downloadURL  https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos2/oxalpha-agent.user.js
@@ -430,7 +430,7 @@
   }
   function machineBusy() {
     const st = W.OxMachine && W.OxMachine.status(), s = (st && st.state) || '';
-    return /считает|загрузка|перезапуск/i.test(s);
+    return !!loop.busy || /считает|загрузка|перезапуск/i.test(s);
   }
   // Готовый отчёт и нет отправки в полёте → ручная отправка кнопкой всегда разрешена
   const manualReady = () => !!loop.lastReport && !loop.sending && !loop.awaiting && !loop.busy && !machineBusy() && !captchaVisible();
@@ -440,17 +440,31 @@
     return !!(loop.awaiting || loop.busy || siteBusy() || machineBusy());
   }
   const modelIdle = () => !busyGate() && !captchaVisible();
+  // Перед собственной отправкой сайтом: если отчёт машины готов, кладём его в поле
+  // (один отчёт при пустом вопросе, иначе «отчёт + вопрос» из поля). Никаких авто-Enter.
+  function armReadyReport() {
+    if (!manualReady() || loop.sending || captchaVisible()) return;
+    const rep = api.report();
+    if (!rep) return;
+    const cur = readInput().trim();
+    const combined = dedupeSend(cur ? rep + '\n\n' + cur : rep);
+    if (combined && combined !== cur) setInput(combined);
+  }
   let siteSendBlocked = false, gateNoteAt = 0;
   function blockSiteSend() {
     if (siteSendBlocked) return;
     siteSendBlocked = true;
     const gate = (e) => {
-      if (e.__oxAgentSend || !busyGate()) return;
+      if (e.__oxAgentSend) return;
       if (e.type === 'keydown') {
         if (e.key !== 'Enter' || e.shiftKey || e.isComposing) return;
       } else if (!(e.target && e.target.closest && e.target.closest('.send-btn'))) return;
+      if (!busyGate()) { armReadyReport(); return; }   // разрешено: отправка идёт, при готовом отчёте он подставляется
       e.preventDefault(); e.stopPropagation();
-      if (Date.now() - gateNoteAt > 1500) { gateNoteAt = Date.now(); barNote('модель занята: отправка заблокирована'); }
+      if (Date.now() - gateNoteAt > 1500) {
+        gateNoteAt = Date.now();
+        barNote(loop.sending ? 'отправка уже идёт' : 'машина/модель занята: отправка заблокирована');
+      }
     };
     document.addEventListener('keydown', gate, true);
     document.addEventListener('click', gate, true);
@@ -870,9 +884,17 @@
     '#oxa-bar .pwr[aria-checked="true"]{background:#12392b;border-color:#3b9c6b;color:#9ff0c8}' +
     '#oxa-bar .pwr[aria-checked="true"] .knob{background:#3b9c6b;transform:translateX(3px);box-shadow:0 0 8px #3b9c6b}' +
     '#oxa-bar .pwr.busy{opacity:.6;cursor:wait}' +
-    '#oxa-bar .pwr-confirm{border-color:#c44!important;color:#ffb4b4!important;background:#3a1a1a!important}';
+    '#oxa-bar .pwr-confirm{border-color:#c44!important;color:#ffb4b4!important;background:#3a1a1a!important}' +
+    // Тонкая рамка вокруг кнопки отправки сайта, когда ВМ включена: зелёная = готова, янтарная = считает, красная = капча/лимит
+    'html[data-oxpower="on"] .send-btn{position:relative;transition:opacity .2s}' +
+    'html[data-oxpower="on"] .send-btn::after{content:"";position:absolute;inset:-2px;border-radius:inherit;' +
+    'border:1px solid #3b9c6b;pointer-events:none;transition:border-color .2s,box-shadow .2s}' +
+    'html[data-oxpower="on"][data-oxmach="busy"] .send-btn{opacity:.55}' +
+    'html[data-oxpower="on"][data-oxmach="busy"] .send-btn::after{border-color:#c98b32;box-shadow:0 0 7px rgba(201,139,50,.45)}' +
+    'html[data-oxpower="on"][data-oxmach="ready"] .send-btn::after{border-color:#3b9c6b;box-shadow:0 0 7px rgba(59,156,107,.45)}' +
+    'html[data-oxpower="on"][data-oxmach="blocked"] .send-btn::after{border-color:#c44;box-shadow:0 0 7px rgba(204,68,68,.45)}';
   const STATE_HINT = {
-    'готов к отправке': 'Ответ готов и ждёт отправки: ↥ отправить в чат, ⤓ вставить в поле',
+    'готов к отправке': 'Ответ готов: «Отправить» при пустом поле шлёт отчёт, при вопросе — отчёт + вопрос; пока машина считает, отправка заблокирована',
     'отправка…': 'Ответ в стадии отправки: ждём подтверждения доставки в chattest_chats',
     'пустая': 'Отчёт доставлен в чат, ждём ответ модели с новым документом ТВП',
     'лимит': 'Сайт отклонил отправку (лимит/проверка): отчёт сохранён, повтори после сброса',
@@ -926,6 +948,16 @@
       const btn = b.querySelector('button[data-act="' + a + '"]');
       if (btn) btn.disabled = locked;
     });
+    // Рамка на кнопке отправки сайта: цвет показывает состояние включённой машины.
+    const root = document.documentElement;
+    if (root) {
+      const powered = !!(W.OxMachine && W.OxMachine.status && W.OxMachine.status().powered);
+      const mach = (captchaVisible() || t === 'лимит' || t === 'ошибка') ? 'blocked'
+        : (loop.sending || loop.awaiting || loop.busy || /вычисляет|загрузка/i.test(t) || machineBusy() || siteBusy()) ? 'busy'
+        : (loop.lastReport || api.lastResult) ? 'ready' : 'idle';
+      if (root.dataset.oxpower !== (powered ? 'on' : 'off')) root.dataset.oxpower = powered ? 'on' : 'off';
+      if (root.dataset.oxmach !== mach) root.dataset.oxmach = mach;
+    }
     if (b.dataset.state !== t) b.dataset.state = t;
   }
   function barNote(m) {
@@ -1141,6 +1173,6 @@
   if (W.OxMachine && W.OxMachine.onStatus) W.OxMachine.onStatus(paintBar);
   if (W.OxMachine && W.OxMachine.onRender) W.OxMachine.onRender(drawRender);
   if (W.OxMachine && W.OxMachine.onDom) W.OxMachine.onDom(domOp);
-  log('installed v3.5 (VM power toggle + hibernation, /home wipe with 2-step confirm; auto-send=' + loop.send + ')');
+  log('installed v3.6 (send-button state frame, machine busy gate, ready-report arm; auto-send=' + loop.send + ')');
   tick();
 })();
