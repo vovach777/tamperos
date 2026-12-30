@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         oxalpha.com — UTF-8 fix + TVP harness
 // @namespace    oxalpha
-// @version      2.7
-// @description  Port of TamperOS 0.4.7 TVP harness with inline status bar above composer, no floating windows or fetch capture: UTF-8/SSE fix, localStorage answer source, Pyodide machine via OxMachine, fullReport, Continue stitching, DONE/Итог, session log, console commands.
+// @version      2.8
+// @description  Port of TamperOS 0.4.7 TVP harness with inline status bar above composer, no floating windows or fetch capture: UTF-8/SSE fix, localStorage answer source, Pyodide machine via OxMachine, fullReport, Continue stitching, DONE/Итог, session log, console commands, delivery check with report preservation on 429/limit.
 // @match        *://oxalpha.com/*
 // @run-at       document-start
 // @grant        unsafeWindow
@@ -17,7 +17,7 @@
   const W = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
   const log = (m) => console.log('[oxalpha-agent]', m);
   const stats = {responses: 0, chunksIn: 0, chunksOut: 0, replacementChars: 0, answers: 0, tvpRuns: 0, debounced: 0};
-  const loop = {on: false, busy: false, goal: '', send: false, steps: 0, reminds: 0, cont: null, seen: '', status: 'не запущена', lastPrompt: '', lastDoc: '', lastReport: '', awaiting: false};
+  const loop = {on: false, busy: false, goal: '', send: false, steps: 0, reminds: 0, cont: null, seen: '', status: 'не запущена', lastPrompt: '', lastDoc: '', lastReport: '', pendingReport: '', awaiting: false, lastError: null};
   let sess = null;
 
   // ---- 1. Root-cause UTF-8 / SSE fix for /api/chat (unchanged, proven) ----
@@ -211,12 +211,19 @@
     const goal = String(task || readInput() || 'исследуй окружение и дай отчёт').trim();
     const prompt = await buildPrompt(goal);
     W.__oxalphaAgent.lastPrompt = prompt;
-    loop.on = true; loop.status = immediately === true ? 'стартовый промпт отправлен' : 'стартовый промпт в поле ввода';
+    loop.on = true; loop.status = immediately === true ? 'отправка стартового промпта…' : 'стартовый промпт в поле ввода';
     loop.steps = 0; loop.reminds = 0; loop.cont = null;
-    loop.lastReport = ''; loop.awaiting = immediately === true;
-    if (W.__oxalphaAgent) W.__oxalphaAgent.lastResult = null;
+    loop.lastReport = ''; loop.awaiting = false; loop.lastError = null;
+    if (W.__oxalphaAgent) { W.__oxalphaAgent.lastResult = null; W.__oxalphaAgent.lastError = null; }
     sNew(goal); sLog('sent', {what: 'стартовый промпт', text: prompt});
+    const before = chatState();
     const ok = paste(prompt, immediately === true);
+    if (ok && immediately === true) {
+      watchDelivery(prompt, before, {consumeReport: false, what: 'стартовый промпт'}).then((m) => {
+        if (/доставлено/.test(m)) { loop.awaiting = true; sStatus('стартовый промпт доставлен, жду ответ'); }
+        else barNote(m);
+      });
+    }
     log(`start: цель «${goal}», ${prompt.length} симв., immediately=${immediately === true}, вставка=${ok}`);
     return {ok, goal, prompt, sent: immediately === true};
   }
@@ -262,16 +269,78 @@
     } catch (_) {}
     return false;
   }
-  function lastAnswerRaw() {
+  function chatState() {
     try {
       const chats = JSON.parse(W.localStorage.getItem('chattest_chats') || '[]');
-      const last = Array.isArray(chats) ? chats.slice().sort((a, b) => new Date(b.updatedAt) - new Date(a.updatedAt))[0] : null;
-      const msgs = (last && Array.isArray(last.messages)) ? last.messages : [];
-      for (let i = msgs.length - 1; i >= 0; i--) {
-        if (msgs[i] && msgs[i].role === 'assistant' && typeof msgs[i].content === 'string' && msgs[i].content) return msgs[i].content;
-      }
-    } catch (e) { log('chattest_chats: ' + e); }
+      if (!Array.isArray(chats) || !chats.length) return null;
+      const c = chats.slice().sort((a, b) => new Date(b.updatedAt) - new Date(a.updatedAt))[0];
+      return {id: c.id, updatedAt: c.updatedAt, msgs: (c && Array.isArray(c.messages)) ? c.messages : []};
+    } catch (e) { log('chattest_chats: ' + e); return null; }
+  }
+  function lastAnswerRaw() {
+    const c = chatState();
+    if (!c) return '';
+    for (let i = c.msgs.length - 1; i >= 0; i--) {
+      const m = c.msgs[i];
+      // Сообщения об ошибке/лимите не являются ответом модели: их текст не прогоняется через машину
+      if (m && m.role === 'assistant' && !m.error && typeof m.content === 'string' && m.content) return m.content;
+    }
     return '';
+  }
+  function lastErrorMsg() {
+    const c = chatState();
+    if (!c) return null;
+    for (let i = c.msgs.length - 1; i >= 0; i--) {
+      const m = c.msgs[i];
+      if (m && m.role === 'assistant' && m.error) return m;
+    }
+    return null;
+  }
+  let seenErr = lastErrorMsg();
+  function handleTransportError(m) {
+    if (!m || seenErr === m) return null;
+    seenErr = m;
+    const text = String(m.content || '');
+    const lim = !!m.limitExhausted || /429|лимит|limit|turnstile|капч/i.test(text);
+    W.__oxalphaAgent.lastError = {text: text.slice(0, 500), limitExhausted: lim, limitType: m.limitType || 'default'};
+    loop.lastError = W.__oxalphaAgent.lastError;
+    loop.awaiting = false;
+    // Отправка не состоялась: отчёт остаётся доступным для повтора
+    if (loop.pendingReport && !loop.lastReport) loop.lastReport = loop.pendingReport;
+    sLog('note', {text: `доставка прервана: ${lim ? 'лимит/проверка' : 'ошибка'} — ${text.slice(0, 200)}`});
+    return idle(lim ? 'лимит/проверка: отчёт сохранён, повтори позже' : 'ошибка отправки: отчёт сохранён');
+  }
+  // Подтверждение доставки по новому пользовательскому сообщению в chattest_chats.
+  // Побеждает ошибка: при 429 сайт добавляет и наше сообщение, и assistant{error:true,limitExhausted:true}.
+  function watchDelivery(sentText, before, opts) {
+    const head = String(sentText || '').slice(0, 120);
+    return new Promise((resolve) => {
+      const check = () => {
+        const c = chatState();
+        const tail = c ? (c.id === before.id ? c.msgs.slice(before.len) : c.msgs) : [];
+        const em = tail.filter((m) => m && m.role === 'assistant' && m.error).pop();
+        if (em) {
+          const msg = handleTransportError(em);
+          return resolve(msg || 'лимит/ошибка: отчёт сохранён');
+        }
+        const hit = tail.some((m) => m && m.role === 'user' && typeof m.content === 'string' &&
+          (m.content === sentText || m.content.slice(0, 120) === head));
+        if (hit) {
+          loop.lastError = null; W.__oxalphaAgent.lastError = null;
+          if (opts.consumeReport) { loop.lastReport = ''; W.__oxalphaAgent.lastResult = null; loop.awaiting = true; }
+          sLog('note', {text: `доставка подтверждена: ${opts.what}`});
+          paintBar();
+          return resolve(opts.what + ': доставлено');
+        }
+        if (Date.now() - started > 4000) {
+          loop.awaiting = false;
+          if (opts.pendingReport && !loop.lastReport) loop.lastReport = opts.pendingReport;
+          return resolve(idle('доставка не подтверждена за 4 с: отчёт сохранён, проверь экран'));
+        }
+        W.setTimeout(check, 150);
+      };
+      W.setTimeout(check, 150);
+    });
   }
   async function tlStep(text, how) {
     if (loop.busy) return;
@@ -306,7 +375,8 @@
       if (!r.ok) { sStatus('прогон не удался: ' + r.error); return; }
       W.__oxalphaAgent.lastResult = r.result || null;
       const rep = fullReport(r.result, source, doc);
-      loop.lastReport = rep; loop.awaiting = false;
+      loop.lastReport = rep; loop.pendingReport = ''; loop.awaiting = false;
+      loop.lastError = null; W.__oxalphaAgent.lastError = null;
       loop.steps++;
       const total = (r.result.summary.match(/total: [^\n]*/) || [''])[0];
       sLog('run', {doc, report: rep, total, sent: false});
@@ -352,6 +422,7 @@
   function onAnswer(text) {
     stats.answers++;
     W.__oxalphaAgent.lastAnswer = text;
+    loop.lastError = null; W.__oxalphaAgent.lastError = null;
     const bad = (text.match(/\uFFFD/g) || []).length;
     log(`ответ: ${text.length} симв., битых ${bad}`);
     if (captchaVisible()) { sStatus('капча на экране: ответ не прогнан'); return; }
@@ -368,6 +439,8 @@
       const raw = W.localStorage.getItem('chattest_chats') || '';
       if (raw !== seen) {
         seen = raw;
+        const em = lastErrorMsg();
+        if (em) handleTransportError(em);
         const text = lastAnswerRaw();
         if (text === seenAns) stats.debounced++;
         if (text && text !== seenAns && text !== candAns) {
@@ -403,7 +476,8 @@
     add('Кнопки-подозреваемые', btns.slice(0, 15));
     const chats = (() => { try { return JSON.parse(W.localStorage.getItem('chattest_chats') || '[]'); } catch (_) { return []; } })();
     const last = Array.isArray(chats) ? chats.slice().sort((a, b) => new Date(b.updatedAt) - new Date(a.updatedAt))[0] : null;
-    add('Последние сообщения (storage)', ((last && last.messages) || []).slice(-4).map((m) => ({role: m.role, error: !!m.error, len: (m.content || '').length, head: String(m.content || '').slice(0, 500)})));
+    add('Последние сообщения (storage)', ((last && last.messages) || []).slice(-4).map((m) => ({role: m.role, error: !!m.error, limitExhausted: !!m.limitExhausted, len: (m.content || '').length, head: String(m.content || '').slice(0, 500)})));
+    add('Доставка', {awaiting: loop.awaiting, pendingReport: loop.pendingReport.length, lastError: loop.lastError});
     add('Агент / петля / машина', Object.assign({}, stats, {loop: Object.assign({}, loop, {busy: undefined}), machine: W.OxMachine ? W.OxMachine.status() : null}));
     return out.join('\n\n');
   }
@@ -421,19 +495,37 @@
   }
   const idle = (m) => { sStatus(m); return m; };
   const api = Object.assign(stats, {
-    loop, lastAnswer: '', lastResult: null, lastPrompt: '', lastDoc: '', lastReport: '', lastDiag: '',
+    loop, lastAnswer: '', lastResult: null, lastPrompt: '', lastDoc: '', lastReport: '', lastDiag: '', lastError: null,
     status: () => W.OxMachine ? W.OxMachine.status() : null,
     start, sendPrompt: start, prompt: start,
     runNow: (immediately) => { const t = lastAnswerRaw(); return t ? onAnswer(t) : null; },
-    report: () => loop.lastReport || (W.__oxalphaAgent.lastResult ? fullReport(W.__oxalphaAgent.lastResult, 'localStorage', loop.lastDoc) : ''),
+    report: () => loop.lastReport || loop.pendingReport || (W.__oxalphaAgent.lastResult ? fullReport(W.__oxalphaAgent.lastResult, 'localStorage', loop.lastDoc) : ''),
+    // Восстановить отчёт после лимита/ошибки отправки (из памяти или из лога текущей сессии)
+    restore: () => {
+      let txt = loop.lastReport || loop.pendingReport;
+      if (!txt && sess) {
+        const ev = (sess.events || []).filter((e) => e.kind === 'run' && e.report).pop();
+        if (ev) txt = ev.report;
+      }
+      if (txt) {
+        loop.lastReport = txt; loop.awaiting = false; loop.lastError = null;
+        api.lastError = null; paintBar();
+      }
+      return txt || '';
+    },
     sendReport: (immediately) => {
       const st = W.OxMachine && W.OxMachine.status();
-      if (loop.busy || (st && /считает|загрузка|перезапуск/i.test(st.state || ''))) return idle('жду машину: отчёт не отправлен');
+      if (loop.busy || (st && /считает|загрузка|перезапуск/i.test(st.state || ''))) return Promise.resolve(idle('жду машину: отчёт не отправлен'));
       const rep = api.report();
-      if (!rep) return idle('машина пустая: отчёта ещё нет');
-      const ok = paste(rep, immediately === true);
-      if (ok && immediately === true) { loop.lastReport = ''; api.lastResult = null; loop.awaiting = true; paintBar(); }
-      return ok ? 'отчёт ' + (immediately === true ? 'отправлен' : 'в поле ввода') : 'поле ввода не найдено';
+      if (!rep) return Promise.resolve(idle('машина пустая: отчёта ещё нет'));
+      if (immediately !== true) return Promise.resolve(paste(rep, false) ? 'отчёт в поле ввода' : 'поле ввода не найдено');
+      const before = chatState();
+      const ok = paste(rep, true);
+      if (!ok) return Promise.resolve('поле ввода не найдено');
+      loop.pendingReport = rep;
+      loop.lastError = null; api.lastError = null;
+      // Потребить отчёт и перейти в «пустая» только после подтверждения доставки
+      return watchDelivery(rep, before, {consumeReport: true, pendingReport: rep, what: 'отчёт'});
     },
     stop: () => { loop.on = false; sStatus('остановлено вручную'); },
     collectDiag,
@@ -485,7 +577,7 @@
     'font:12px/1.4 ui-monospace,Consolas,monospace;opacity:.92}' +
     '#oxa-bar[data-state="вычисляет"]{border-color:#c98b32}' +
     '#oxa-bar[data-state="готов ответ"]{border-color:#3b9c6b}' +
-    '#oxa-bar[data-state="ошибка"],#oxa-bar[data-state="капча"]{border-color:#c44}' +
+    '#oxa-bar[data-state="ошибка"],#oxa-bar[data-state="лимит"],#oxa-bar[data-state="капча"]{border-color:#c44}' +
     '#oxa-bar .st{flex:1 1 130px;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#8fa3c8}' +
     '#oxa-bar .sep{width:1px;height:14px;background:#3b4255;margin:0 2px}' +
     '#oxa-bar button{background:transparent;color:#e8ecf4;border:1px solid transparent;border-radius:5px;' +
@@ -495,6 +587,7 @@
   function stateText() {
     const st = W.OxMachine && W.OxMachine.status(), s = (st && st.state) || '';
     if (captchaVisible()) return 'капча';
+    if (loop.lastError) return loop.lastError.limitExhausted ? 'лимит' : 'ошибка';
     if (/ошибка/i.test(s)) return 'ошибка';
     if (loop.busy || /считает/i.test(s)) return 'вычисляет';
     if (/загрузка|перезапуск/i.test(s)) return 'загрузка…';
@@ -536,8 +629,8 @@
         const b = e.target.closest('button[data-act]'); if (!b) return;
         e.preventDefault(); e.stopPropagation();
         switch (b.dataset.act) {
-          case 'insert': barNote(api.sendReport(false)); break;
-          case 'insert-send': barNote(api.sendReport(true)); break;
+          case 'insert': api.sendReport(false).then(barNote); break;
+          case 'insert-send': api.sendReport(true).then(barNote); break;
           case 'restart': W.OxMachine && W.OxMachine.stop(); sStatus('машина перезапущена (/home сохранён)'); barNote('перезапуск'); break;
           case 'start': start().then((r) => barNote('промпт вставлен · ' + r.goal.slice(0, 30))); break;
           case 'copy-all': api.copyAllAnswers().then((ok) => barNote(ok ? 'все ответы скопированы' : 'копирование отклонено')); break;
@@ -548,11 +641,11 @@
     if (bar.parentNode !== box.parentNode || bar.nextElementSibling !== box) box.parentNode.insertBefore(bar, box);
     paintBar();
   }
-  const mark = () => { try { document.documentElement.setAttribute('data-oxagent', '2'); } catch (_) {} };
+  const mark = () => { try { document.documentElement.setAttribute('data-oxagent', '3'); } catch (_) {} };
   if (document.documentElement) mark(); else document.addEventListener('DOMContentLoaded', mark, {once: true});
   const ui = () => { try { attachBar(); } catch (e) { log('UI: ' + e); } };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', ui, {once: true}); else ui();
   if (W.OxMachine && W.OxMachine.onStatus) W.OxMachine.onStatus(paintBar);
-  log('installed v2.7 (inline status bar above composer, no floating windows, auto-send=' + loop.send + ')');
+  log('installed v2.8 (delivery check + report preserved on 429/limit, no floating windows, auto-send=' + loop.send + ')');
   tick();
 })();
