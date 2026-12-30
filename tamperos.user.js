@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ТамперОС
 // @namespace    tamperos
-// @version      0.5.2
+// @version      0.5.3
 // @description  Харнесс в браузере: своя машина (Pyodide) прямо на странице чата; находит ТВП в ответах, гоняет и петлёй отдаёт результат модели.
 // @match        *://*/*
 // @noframes
@@ -384,7 +384,9 @@
       if (V.w) V.w.terminate();
       V.w = null; V.ready = null;
       for (const [id, cb] of V.waiting) cb({k: 'fail', id, error: why});
-      V.waiting.clear(); V.state = why; wantRender();
+      V.waiting.clear(); V.state = why; V.slot = null;
+      for (const t of VS.timers.values()) clearTimeout(t);
+      VS.timers.clear(); wantRender();
     }
     function vStart() {
       if (V.ready) return V.ready;
@@ -404,14 +406,33 @@
           const m = e.data;
           if (m.k === 'ready') { clearTimeout(t); V.state = 'готова'; L(`vos.js: готова, команд BusyBox ${m.applets}`); wantRender(); resolve(true); return; }
           if (m.k === 'bootfail') { clearTimeout(t); reject(new Error('vos.js не поднялась: ' + m.error)); return; }
+          if (m.k === 'slot') { vSlot(m); return; }
+          if (m.k === 'slotend') { vSlotEnd(m); return; }
           const cb = V.waiting.get(m.id); if (cb) { V.waiting.delete(m.id); cb(m); }
         };
-        w.postMessage({k: 'init', base: VOS_BASE});
+        w.postMessage({k: 'init', base: VOS_BASE, runner: res('runner') || ''});
       }).catch((e) => { V.err = e.message; vStop('ошибка: ' + e.message); throw e; });
       return V.ready;
     }
     // Таймаут: для ячейки сначала 0x03 (прерывание, переменные живут); не ответила за 3 с — значит, висит внутри C
     // (например sum(range(10**12))) и держит весь воркер: тогда воркер останавливается, файлы и переменные vos.js пропадают.
+    // Срок слота ТВП в машине vos.js считает страница (в её Python нет setitimer): по сроку — intr со своим номером
+    // слота (KeyboardInterrupt, ядро и журнал живут); слот не кончился ещё за 2 с (висит внутри C) — воркер останавливается.
+    const VS = {timers: new Map()};
+    function vSlot(m) {
+      V.slot = m;
+      const t1 = setTimeout(() => {
+        if (V.w) V.w.postMessage({k: 'intr', slot: m.seq});
+        VS.timers.set(m.seq, setTimeout(() => {
+          const cb = V.waiting.get(m.id);
+          L(`vos.js: слот [${m.table}] строка ${m.n} не прервался за ${m.t} с + 2 с — машина остановлена`);
+          if (cb) { V.waiting.delete(m.id); cb({k: 'killed', slot: m}); }
+          vStop('остановлена: слот висел внутри C');
+        }, 2000));
+      }, m.t * 1000);
+      VS.timers.set(m.seq, t1);
+    }
+    function vSlotEnd(m) { clearTimeout(VS.timers.get(m.seq)); VS.timers.delete(m.seq); V.slot = null; }
     async function vCall(msg, transfer, sec) {
       if (!V.on) return {k: 'fail', error: 'машина vos.js выключена (меню «ТамперОС: машина vos.js…»)'};
       try { await vStart(); } catch (e) { return {k: 'fail', error: e.message}; }
@@ -457,6 +478,18 @@
           return r.k === 'done' ? {ok: r.done === 'ok', done: r.done, value: r.value, out: r.out, err: r.err, ms: r.ms} : {ok: false, done: 'error', error: r.error, killed: !!r.killed};
         },
         cmd: (line) => MACH.cmd(line),
+        // Документ ТВП в python3 машины vos.js (тот же раннер, журнал живёт в ядре). Пока не по умолчанию: петля
+        // гоняет документы в Pyodide.
+        async runDoc(doc) {
+          const r = await vCall({k: 'tvp', doc: String(doc)}, null, 600);
+          if (r.k === 'done') return {ok: true, result: {summary: r.summary, results: r.results, journal: r.journal}};
+          if (r.k === 'killed') {
+            const s = r.slot || {};
+            return {ok: true, result: {summary: `⏱ [${s.table}] строка ${s.n}: timeout >${s.t}s — слот не прервался, машина vos.js остановлена, ` +
+              `её файлы и переменные потеряны\n📊 total: прогон прерван`, results: [], journal: '', killed: true}};
+          }
+          return {ok: false, error: 'машина vos.js: ' + r.error};
+        },
       },
       async write(path, text) { const r = await request('save', text, null, {path}); return r.ok ? {ok: true, path: '/home/' + String(path).replace(/^\/+/, '')} : r; },
       async read(path) {

@@ -408,7 +408,16 @@ async function vosMachine(ok) {
   const p6 = await M.vos.cell('"y" in dir()');
   const c5 = !p5.ok && p5.killed && /не прервалась/.test(p5.error) && p6.ok && p6.value === 'False';
   console.log((c5 ? 'OK   ' : 'FAIL ') + `ячейка висит внутри C: ${p5.error}; новая машина, переменных нет: ${p6.value}`);
-  return ok && c1 && c2 && c3 && c4 && c5;
+  // документ ТВП в python3 машины vos.js: срок слота считает страница (события slot/slotend)
+  const d1 = await M.vos.runDoc('!init: TIMEOUT=0.5\n!table: a\n| 1 | `!?2 + 2 == 4` |\n!table: b\n| 1 | `!?(lambda: [0 for _ in iter(int, 1)])()` |\n');
+  const d2 = await M.vos.runDoc('!table: c\n| 1 | `!?3 * 3 == 9` |\n');
+  const c6 = d1.ok && /\[a\] passed 1\/1/.test(d1.result.summary) && /timeout >0\.5s/.test(d1.result.summary) && d2.ok && /total: 1\/1/.test(d2.result.summary);
+  console.log((c6 ? 'OK   ' : 'FAIL ') + `ТВП в vos.js: ${d1.ok ? d1.result.summary.split('\n').slice(0, 2).join(' | ') : d1.error}; после таймаута: ${d2.ok ? d2.result.summary.split('\n')[0] : d2.error}`);
+  const d3 = await M.vos.runDoc('!init: TIMEOUT=0.5\n!table: h\n| 1 | `!?sum(range(10**13)) > 0` |\n');
+  const d4 = await M.vos.runDoc('!table: e\n| 1 | `!?1 == 1` |\n');
+  const c7 = d3.ok && d3.result.killed && /не прервался/.test(d3.result.summary) && d4.ok && /total: 1\/1/.test(d4.result.summary);
+  console.log((c7 ? 'OK   ' : 'FAIL ') + `слот висит внутри C: ${d3.ok ? d3.result.summary.split('\n')[0] : d3.error}; новая машина: ${d4.ok ? d4.result.summary.split('\n')[0] : d4.error}`);
+  return ok && c1 && c2 && c3 && c4 && c5 && c6 && c7;
 }
 
 // tos3, режим «подставка» (по образцу tos2): петля сама ничего не отправляет. «Начать» — стартовый промпт ждёт твоего

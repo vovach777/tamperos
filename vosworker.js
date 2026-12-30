@@ -11,7 +11,10 @@
 //   main → worker: {k:'init', base}                      поднять машину
 //                  {k:'cmd', id, line, cwd?}             выполнить команду
 //                  {k:'cell', id, code}                  ячейка Python (ядро поднимается на первой)
-//                  {k:'intr'}                            прервать текущую ячейку (0x03)
+//                  {k:'intr', req?, slot?}               прервать (0x03): ячейку запроса req или слот номер slot;
+//                                                        опоздавшее (ячейка/слот уже кончились) не делает ничего
+//                  {k:'tvp', id, doc}                    прогнать документ ТВП (runner_tamperos.py из init)
+//   worker → main: ... | {k:'slot', id, seq, t, table, n} | {k:'slotend', id, seq}   срок слота считает страница
 //                  {k:'write', id, path, data}           положить файл (ArrayBuffer)
 //                  {k:'read', id, path}                  прочитать файл
 //                  {k:'ls', id, path?}                   список каталога
@@ -20,6 +23,7 @@
 'use strict';
 
 const HOME = '/root';
+let RUNNER = '';
 let VOS = '', fs = null, busybox = null, tcc = null, python = null, APPLETS = null;
 
 async function bin(name) {
@@ -41,7 +45,7 @@ function untar(tar) {
 }
 
 async function boot(m) {
-  VOS = m.base;
+  VOS = m.base; RUNNER = m.runner || '';
   importScripts(VOS + 'src/memfs.js', VOS + 'src/host.js', VOS + 'core/wasmproc.js', VOS + 'core/wasmterm.js',
     VOS + 'core/wasmcore.js', VOS + 'bin/applets.js', VOS + 'src/wasmmat.js');
   APPLETS = new Set(self.VOS_APPLETS);
@@ -97,6 +101,8 @@ function kernStart() {
       let m; try { m = JSON.parse(l.slice(at)); } catch (_) { continue; }
       if (m.ready) { readyNow(true); continue; }
       const w = k.wait.get(m.id); if (!w) continue;
+      if (m.slot) { k.slot = {seq: ++slotSeq}; postMessage(Object.assign({k: 'slot', id: w.req, seq: k.slot.seq}, m.slot)); continue; }
+      if (m.slotend) { const q = k.slot ? k.slot.seq : 0; k.slot = null; postMessage({k: 'slotend', id: w.req, seq: q}); continue; }
       if (m.stream) w[m.stream === 'stderr' ? 'err' : 'out'].push(m.text);
       if (m.done) { k.wait.delete(m.id); w.resolve({done: m.done, value: m.value, out: w.out.join(''), err: w.err.join('')}); }
     }
@@ -115,12 +121,12 @@ function kernDead(why) {
   kern = null; k.fail(new Error(why));
   for (const w of k.wait.values()) w.resolve({done: 'error', value: null, out: w.out.join(''), err: w.err.join('') + why + '\n'});
 }
-let cellSeq = 0;
-async function cell(code) {
+let cellSeq = 0, slotSeq = 0;
+async function cell(code, req) {
   await kernStart();
   const k = kern, id = ++cellSeq, t0 = performance.now();
   const r = await new Promise((resolve) => {
-    k.wait.set(id, {resolve, out: [], err: []});
+    k.wait.set(id, {resolve, out: [], err: [], req});
     k.core.feedTerminal(new TextEncoder().encode(JSON.stringify({id, code: String(code)}) + '\n'));
   });
   return Object.assign(r, {ms: Math.round(performance.now() - t0)});
@@ -161,6 +167,92 @@ async function cmd(line, cwd) {
   return {out: join(out), err: join(err), code, ms: Math.round(performance.now() - t0), cut: outN > LIMIT || errN > LIMIT};
 }
 
+// ---- документ ТВП в python3 машины ----
+// Раннер тот же, что у Pyodide. signal.setitimer в этом Python нет, поэтому таймер подключается через set_timer():
+// начало и конец слота ядро сообщает строками {slot} / {slotend}, воркер передаёт их странице, срок считает страница
+// и по нему шлёт intr со своим номером слота. Пока идёт прогон, SIGINT действует только внутри слота: опоздавшее
+// прерывание между слотами ничего не ломает. Журнал (_tvp_persist) живёт в ядре между прогонами.
+const TVP_PRELUDE = String.raw`
+import sys, json, time, signal, importlib.util, __main__ as _K
+# грузим по пути: каталог /root/.tos ядро уже прочитало при старте, а importlib.invalidate_caches() тянет socket
+_spec = importlib.util.spec_from_file_location("runner_tamperos", "/root/.tos/runner_tamperos.py")
+_tvp = importlib.util.module_from_spec(_spec); sys.modules["runner_tamperos"] = _tvp; _spec.loader.exec_module(_tvp)
+_TOS = {"until": None, "inside": False}
+def _tos_start(t):
+    _TOS["until"] = time.monotonic() + float(t); _TOS["inside"] = True
+    _K.emit(slot={"t": float(t), "table": str(_tvp._SLOT_INFO["table"]), "n": int(_tvp._SLOT_INFO["n"] or 0)})
+def _tos_stop():
+    late = _TOS["until"] is not None and time.monotonic() > _TOS["until"]
+    _TOS["until"] = None; _TOS["inside"] = False
+    _K.emit(slotend=True)
+    return late
+_tvp.set_timer(_tos_start, _tos_stop)
+_tvp_persist = {}
+def _tos_sigint(sig, frm):
+    if _TOS["inside"]:
+        raise KeyboardInterrupt
+def _tos_doc_error(doc, e):
+    where = ""
+    if isinstance(e, SyntaxError):
+        try:
+            for it in _tvp.parse_doc(doc):
+                if it[0] == "def":
+                    try:
+                        h = it[1][6:].strip() if it[1].startswith("async ") else it[1]
+                        compile(("async def " if it[1].startswith("async ") else "def ") + h + ":\n" + "\n".join(it[2]), "<def>", "exec")
+                    except SyntaxError as e2:
+                        ln = (e2.lineno or 1) - 1
+                        txt = (e2.text or (it[2][ln - 1] if 0 < ln <= len(it[2]) else "")).strip()
+                        where = " в !def %s, строка %s тела: %s" % (it[1], ln, txt)
+                        e = e2
+                        break
+        except Exception:
+            pass
+    msg = "%s: %s%s" % (type(e).__name__, getattr(e, "msg", None) or e, where)
+    if "await" in msg and "async" in msg:
+        msg += " — для await пиши !def async имя(...)"
+    return {"summary": "💥 документ не выполнен: " + msg + "\n📊 total: 0/0 — прогон не начался, исправь документ", "results": [], "journal": "", "doc_error": msg}
+def _tos_run_tvp(path_in, path_out):
+    doc = open(path_in, encoding="utf-8").read()
+    old = signal.signal(signal.SIGINT, _tos_sigint)
+    try:
+        try:
+            # asyncio в этом Python не поднимается (нет _socket): корутины слотов доводит run_doc без цикла событий,
+            # await, который ждёт по-настоящему (asyncio.sleep, сеть), — сбой документа с понятной причиной
+            summary, results, journal = _tvp.run_doc(doc, _tvp_persist)
+        except RuntimeError as e:
+            r = _tos_doc_error(doc, RuntimeError(str(e).replace("выполняет только машина ТамперОС в браузере", "в машине vos.js не выполнить: в её Python нет asyncio")))
+        except Exception as e:
+            r = _tos_doc_error(doc, e)
+        else:
+            r = {"summary": summary, "results": [[t, n, s, shown, ok, why] for (t, n, s, shown, ok, why) in results], "journal": repr(journal)}
+    finally:
+        signal.signal(signal.SIGINT, old)
+        _TOS["until"] = None; _TOS["inside"] = False
+    with open(path_out, "w", encoding="utf-8") as f:
+        json.dump(r, f, ensure_ascii=False)
+    return r["summary"].splitlines()[0] if r["summary"] else ""
+`;
+async function tvp(doc, req) {
+  if (!RUNNER) throw new Error('у машины vos.js нет runner_tamperos.py (init без runner)');
+  await kernStart();
+  const k = kern;
+  if (!k.tvp) {
+    mkdirs(HOME + '/.tos/x');
+    put(HOME + '/.tos/runner_tamperos.py', new TextEncoder().encode(RUNNER), 0o644);
+    const r = await cell(TVP_PRELUDE, req);
+    if (r.done !== 'ok') throw new Error('раннер ТВП не загрузился: ' + (r.err || r.done));
+    k.tvp = true;
+  }
+  put(HOME + '/.tos/doc.md', new TextEncoder().encode(String(doc)), 0o644);
+  try { fs.unlink(HOME + '/.tos/result.json'); } catch (_) {}
+  const r = await cell("_tos_run_tvp('/root/.tos/doc.md', '/root/.tos/result.json')", req);
+  let res = null;
+  try { res = JSON.parse(new TextDecoder().decode(fs.readFile(HOME + '/.tos/result.json'))); } catch (_) {}
+  if (!res) throw new Error('прогон не дал результата: ' + (r.done === 'interrupted' ? 'прерван' : (r.err || r.done)).trim().split('\n').slice(-3).join(' | '));
+  return Object.assign(res, {ms: r.ms});
+}
+
 const clean = (p) => {
   const s = String(p || '');
   if (s.split('/').includes('..')) throw new Error('плохой путь: ' + p);
@@ -184,8 +276,15 @@ self.onmessage = async (e) => {
     await ready;
     let r;
     if (m.k === 'cmd') r = await cmd(m.line, m.cwd);
-    else if (m.k === 'cell') r = await cell(m.code);
-    else if (m.k === 'intr') { if (kern) kern.core.feedTerminal(new Uint8Array([3])); r = {}; }
+    else if (m.k === 'cell') r = await cell(m.code, m.id);
+    else if (m.k === 'tvp') r = await tvp(m.doc, m.id);
+    else if (m.k === 'intr') {
+      // опоздавшее прерывание (слот или ячейка уже кончились) не трогает следующие
+      const k = kern, busy = k && [...k.wait.values()];
+      const hit = k && (m.slot ? k.slot && k.slot.seq === m.slot : m.req ? busy.some((w) => w.req === m.req) : busy.length > 0);
+      if (hit) k.core.feedTerminal(new Uint8Array([3]));
+      r = {hit: !!hit};
+    }
     else if (m.k === 'write') { const p = clean(m.path); mkdirs(p); put(p, new Uint8Array(m.data), 0o644); r = {path: p}; }
     else if (m.k === 'read') { const p = clean(m.path); r = {path: p, text: new TextDecoder().decode(fs.readFile(p))}; }
     else if (m.k === 'ls') { const p = clean(m.path || HOME); r = {path: p, files: fs.readdir(p).map((e) => (e.isDirectory() ? e.name + '/' : e.name))}; }
