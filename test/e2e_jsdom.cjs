@@ -162,7 +162,7 @@ async function tvpLoop(ok) {
     for (;;) { const { done, value } = await rd.read(); if (done) break; all += new TextDecoder().decode(value); }
     const a = X.document.createElement('div'); a.className = 'msg msg-assistant'; a.textContent = all; X.document.querySelector('.msgs').appendChild(a);
   });
-  const L = X.__tamperos_tl;
+  const L = X.__tamperos_tl; L.tl.mode = 'loop';
   const inp = L.inputsText().join('\n');
   const c0 = /поле ввода \[общий\]: textarea\[id="in"\]/.test(inp) && /кнопка «отправить» \[эвристика\]: button\[type="submit"\]\[aria-label="Send"\]/.test(inp);
   console.log((c0 ? 'OK   ' : 'FAIL ') + 'поиск поля ввода и кнопки «отправить»:\n' + inp);
@@ -230,7 +230,7 @@ async function tvpLimit(ok) {
     for (;;) { const { done, value } = await rd.read(); if (done) break; all += new TextDecoder().decode(value); }
     const a = X.document.createElement('div'); a.className = 'msg msg-assistant'; a.textContent = all; X.document.querySelector('.msgs').appendChild(a);
   });
-  const L = X.__tamperos_tl;
+  const L = X.__tamperos_tl; L.tl.mode = 'loop';
   X.__tamperos.toggleWin();
   const w = X.__tamperos.getWin();
   w.shadowRoot.querySelector('.tabs button[data-t="loop"]').click();
@@ -260,7 +260,7 @@ async function tvpLimit(ok) {
   R.__TAMPEROS_TEST__ = true; R.TextDecoder = TextDecoder;
   const sent2 = []; R.document.querySelector('form').addEventListener('submit', (e) => { e.preventDefault(); sent2.push(R.document.getElementById('in2').value); });
   runUserscript(R, USER);
-  const RL = R.__tamperos_tl;
+  const RL = R.__tamperos_tl; RL.tl.mode = 'loop';
   await RL.tlTakeLast();
   for (let i = 0; i < 80 && !sent2.length; i++) await new Promise((r) => setTimeout(r, 300));
   const rs = (await R.__tamperos_s.sAll()).find((x) => x.goal === 'лимит');
@@ -304,6 +304,7 @@ function scriptedChat(name, replies) {
   X.document.querySelector('.retry').addEventListener('click', () => { seen.push('(повтор сайта)'); answer(); });
   const wait = async (cond, n = 100) => { for (let i = 0; i < n && !cond(); i++) await new Promise((q) => setTimeout(q, 300)); return cond(); };
   const say = (t) => { ta.value = t; X.document.querySelector('button[type=submit]').click(); };
+  X.__tamperos_tl.tl.mode = 'loop';
   return { X, L: X.__tamperos_tl, ta, seen, wait, say, turns: () => turn };
 }
 
@@ -401,6 +402,51 @@ async function vosMachine(ok) {
   return ok && c1 && c2 && c3;
 }
 
+// tos3, режим «подставка» (по образцу tos2): петля сама ничего не отправляет. «Начать» — стартовый промпт ждёт твоего
+// первого сообщения и уходит вместе с ним (твой текст — цель). Ответ с документом машина гоняет сама, результат ждёт
+// и уходит первым вместе с твоим следующим сообщением (Enter или кнопка сайта). Пустое поле — плашка «отправить сейчас».
+async function tvpAttach(ok) {
+  const A = 'Проверяю.\n```tvp\n!table: a\n| 1 | `!?1 + 1 == 2` |\n```';
+  const C = scriptedChat('tlatt', [A, 'Ну вот, поговорили.', '```tvp\n!table: b\n| 1 | `!?2 * 2 == 4` |\n```', 'DONE']);
+  const { L, X, ta, seen, wait } = C;
+  L.tl.mode = 'attach';
+  L.tlStart();
+  const chip = () => { const h = X.document.querySelector('.tos-chip'); return h && h.shadowRoot && h.shadowRoot.querySelector('button'); };
+  const c0 = seen.length === 0 && !ta.value && L.tl.preamble && /стартовый промпт/.test(chip() ? chip().textContent : '');
+  console.log((c0 ? 'OK   ' : 'FAIL ') + 'подставка: «Начать» ничего не отправил и не вставил, плашка «стартовый промпт уйдёт с твоим первым сообщением»');
+  ta.value = 'Посчитай 1+1'; ta.dispatchEvent(new X.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+  await wait(() => seen.length >= 1);
+  const c1 = /^Ты подключена/.test(seen[0] || '') && /ЦЕЛЬ: Посчитай 1\+1$/.test(seen[0] || '') && seen.length === 1;
+  console.log((c1 ? 'OK   ' : 'FAIL ') + 'первое сообщение ушло одним: стартовый промпт, цель — твой текст');
+  await wait(() => !!L.tl.pending);
+  await new Promise((r) => setTimeout(r, 800));
+  const c2 = /📊 total: 1\/1/.test(L.tl.pending || '') && seen.length === 1 && !ta.value && /результат машины/.test(chip() ? chip().textContent : '');
+  console.log((c2 ? 'OK   ' : 'FAIL ') + `ответ с документом прогнан, результат ждёт (в чат ничего, поле пустое): ${L.tl.status}`);
+  ta.value = 'а теперь просто поговорим'; X.document.querySelector('button[type=submit]').click();
+  await wait(() => seen.length >= 2);
+  const c3 = /📊 total: 1\/1/.test(seen[1] || '') && /а теперь просто поговорим$/.test(seen[1] || '') && seen[1].indexOf('📊') < seen[1].indexOf('а теперь') && !L.tl.pending;
+  console.log((c3 ? 'OK   ' : 'FAIL ') + 'твоя отправка кнопкой сайта: результат машины первым, твой текст после, одним сообщением');
+  await wait(() => L.tl.wait);
+  await new Promise((r) => setTimeout(r, 500));
+  const c4 = L.tl.wait && seen.length === 2 && !ta.value && /напомнить формат/.test(chip() ? chip().textContent : '');
+  console.log((c4 ? 'OK   ' : 'FAIL ') + 'ответ без документа: ничего не ушло и не вставлено, только плашка «напомнить формат»');
+  ta.value = 'ладно, посчитай 2*2'; ta.dispatchEvent(new X.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+  await wait(() => seen.length >= 3);       // без результата машины перехвата нет: сайт отправляет сам
+  const c5 = seen[2] === 'ладно, посчитай 2*2';
+  if (!c5) X.document.querySelector('button[type=submit]').click();
+  await wait(() => !!L.tl.pending);
+  await new Promise((r) => setTimeout(r, 800));
+  chip() && chip().click();                  // «отправить сейчас» при пустом поле
+  await wait(() => seen.length >= 4);
+  const c6 = /\[b\]/.test(seen[3] || '') && /📊 total: 1\/1/.test(seen[3] || '') && !L.tl.pending;
+  console.log((c6 ? 'OK   ' : 'FAIL ') + 'пустое поле, плашка «отправить сейчас»: ушёл один результат машины');
+  const ses = (await X.__tamperos_s.sAll()).find((x) => x.goal === 'Посчитай 1+1');
+  const kinds = ses ? ses.events.map((e) => e.kind) : [];
+  const c7 = kinds.filter((k) => k === 'run').length === 2 && kinds.filter((k) => k === 'human').length >= 2;
+  console.log((c7 ? 'OK   ' : 'FAIL ') + `журнал: прогонов ${kinds.filter((k) => k === 'run').length}, слов человека ${kinds.filter((k) => k === 'human').length} (${kinds.join(',')})`);
+  return ok && c0 && c1 && c2 && c3 && c4 && c6 && c7;
+}
+
 async function tvpFinal(ok) {
   const X = tab('tlfin', 'https://tlfin.example/chat', '<!doctype html><body><div class="msgs"></div><form><textarea id="in"></textarea><button type="submit" aria-label="Send">→</button></form></body>');
   X.__TAMPEROS_TEST__ = true; X.TextDecoder = TextDecoder;
@@ -425,7 +471,7 @@ async function tvpFinal(ok) {
     for (;;) { const { done, value } = await rd.read(); if (done) break; all += new TextDecoder().decode(value); }
     const a = X.document.createElement('div'); a.className = 'msg msg-assistant'; a.textContent = all; X.document.querySelector('.msgs').appendChild(a);
   });
-  const L = X.__tamperos_tl;
+  const L = X.__tamperos_tl; L.tl.mode = 'loop';
   X.__tamperos.toggleWin();
   const w = X.__tamperos.getWin();
   w.shadowRoot.querySelector('.tabs button[data-t="loop"]').click();
@@ -452,7 +498,7 @@ async function siteSelectors(ok) {
   const S = tab('odd', 'https://odd.example/', '<!doctype html><body><div class="bubble bot">ответ 1</div><div class="bubble me">вопрос</div><div class="bubble bot">ответ 2</div><div class="composer-x" contenteditable="plaintext-only">…</div><div role="button" class="go-btn" aria-label="Go">→</div></body>');
   S.__TAMPEROS_TEST__ = true;
   runUserscript(S, USER);
-  const L = S.__tamperos_tl;
+  const L = S.__tamperos_tl; L.tl.mode = 'loop';
   const c1 = L.inputBox() === null && /НЕ НАЙДЕНО/.test(L.inputsText()[0]);
   console.log((c1 ? 'OK   ' : 'FAIL ') + 'общие правила не нашли нестандартное поле ввода: ' + L.inputsText()[0]);
   S.__tamperos.toggleWin();
@@ -532,7 +578,7 @@ async function tvpCont(ok) {
   runUserscript(X, USER);
   const ta = X.document.querySelector('textarea');
   ta.addEventListener('keydown', (e) => { if (e.key === 'Enter') { const v = ta.value; ta.value = ''; ask(v); } });
-  const L = X.__tamperos_tl;
+  const L = X.__tamperos_tl; L.tl.mode = 'loop';
   L.tl.goal = 'длинный документ';
   L.tlStart();
   let st = '';
@@ -748,6 +794,7 @@ async function lossySite(ok) {
       ok = (await tvpManual(ok));
       ok = (await tvpHxLogic(ok));
       ok = (await vosMachine(ok));
+      ok = (await tvpAttach(ok));
       ok = (await tvpCont(ok));
       ok = (await lazyKernel(ok));
       ok = (await siteSelectors(ok));

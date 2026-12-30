@@ -1,5 +1,5 @@
 // Машина vos.js (vosworker.js) в node: настоящий воркер в worker_threads, файлы vos.js с диска вместо jsDelivr.
-//   VOS_DIR=<клон vovach777/vos.js на b67b2c5> node test/vos_node.cjs
+//   VOS_DIR=<клон vovach777/vos.js на a481102> node test/vos_node.cjs
 'use strict';
 const path = require('path'), fs = require('fs');
 const { Worker, isMainThread, parentPort, workerData } = require('worker_threads');
