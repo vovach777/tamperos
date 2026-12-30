@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         OxMachine Core
 // @namespace    oxmachine
-// @version      1.1.0
+// @version      1.2.0
 // @description  Isolated Pyodide/TVP computation machine as a library. No site hooks, no fetch wrapping, no UI. Exposes unsafeWindow.OxMachine.
 // @updateURL    https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos2/ox-machine-lib.user.js
 // @downloadURL  https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos2/ox-machine-lib.user.js
@@ -22,6 +22,7 @@
   const L = (m) => console.log('[oxmachine]', m);
   const listeners = new Set();
   const renderListeners = new Set();
+  let domHandler = null;
   const status = () => ({state: K.state, boots: K.boots, mode: kMode(), err: K.err, info: Object.assign({}, K.info)});
   const wantRender = () => { for (const f of listeners) try { f(status()); } catch (_) {} };
 
@@ -76,6 +77,16 @@
       const m = e.data;
       if (m.k === 'render') {
         for (const f of renderListeners) try { f({content: m.content, title: m.title || '', mime: m.mime || 'text/plain'}); } catch (_) {}
+        return;
+      }
+      if (m.k === 'domreq') {
+        const reply = (r) => { try { K.w && K.w.postMessage({k: 'domres', id: m.id, result: r || {ok: false, error: 'DOM: пустой ответ'}}); } catch (_) {} };
+        if (!domHandler) { reply({ok: false, error: 'DOM: адаптер не подписан (onDom)'}); return; }
+        try {
+          const r = domHandler({op: m.op, payload: m.payload || {}});
+          if (r && typeof r.then === 'function') r.then(reply, (e) => reply({ok: false, error: String(e && e.message || e)}));
+          else reply(r);
+        } catch (e) { reply({ok: false, error: String(e && e.message || e)}); }
         return;
       }
       if (m.k === 'slot') {
@@ -185,6 +196,8 @@
       return p;
     },
     onRender: (cb) => { renderListeners.add(cb); return () => renderListeners.delete(cb); },
+    // DOM-мост: адаптер подписывается на запросы воркера find/fill/templates/clear
+    onDom: (cb) => { domHandler = typeof cb === 'function' ? cb : null; return () => { if (domHandler === cb) domHandler = null; }; },
     hx: (opts) => request('hx', null, null, {hx: opts || {}}),
     status,
     onStatus: (cb) => { listeners.add(cb); return () => listeners.delete(cb); },

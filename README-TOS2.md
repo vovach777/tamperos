@@ -58,7 +58,7 @@ oxalpha.com /chat
 3. Установить **оба** скрипта с `tos2` (порядок не важен, канонический путь `/refs/heads/tos2/` без кэша ветки):
    - `https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos2/ox-machine-lib.user.js`
    - `https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos2/oxalpha-agent.user.js`
-   В шапке обоих прописаны `@updateURL` и `@downloadURL` на эти же raw-файлы, поэтому обновления приходят из git даже если скрипт когда-то был вставлен копипастой. Если версия в панели не меняется: Tampermonkey → «Управление скриптами» → «Проверить обновления» (или переустановить по raw-ссылке), затем обновить вкладку чата. Текущая версия видна в консоли: `[oxalpha-agent] installed v3.2` и `document.documentElement.dataset.oxagent === "3"`; либа — `v1.1.0` (`data-oxmachine="1"`). Ресурсы `worker.js` / `runner_tamperos.py` / `hxbrowser.zip` в шапке либы тоже берутся с `tos2` (`/refs/heads/tos2/...`), чтобы обновление приносило новый воркер.
+   В шапке обоих прописаны `@updateURL` и `@downloadURL` на эти же raw-файлы, поэтому обновления приходят из git даже если скрипт когда-то был вставлен копипастой. Если версия в панели не меняется: Tampermonkey → «Управление скриптами» → «Проверить обновления» (или переустановить по raw-ссылке), затем обновить вкладку чата. Текущая версия видна в консоли: `[oxalpha-agent] installed v3.3` и `document.documentElement.dataset.oxagent === "3"`; либа — `v1.2.0` (`data-oxmachine="1"`). Ресурсы `worker.js` / `runner_tamperos.py` / `hxbrowser.zip` в шапке либы тоже берутся с `tos2` (`/refs/heads/tos2/...`), чтобы обновление приносило новый воркер.
 4. Перезагрузить `https://oxalpha.com/chat`.
 5. Проверить консоль (F12):
    ```
@@ -207,13 +207,17 @@ __oxalphaAgent.session()                       // текущая сессия и
 
 Таймаут слота: если сайт `crossOriginIsolated`, слот прерывается через `SharedArrayBuffer` (ядро живёт); иначе воркер перезапускается и переменные ядра теряются. Режим виден в `status().mode`.
 
-### Персистентность, пакеты, дефы и рендер (lib 1.1.0)
+### Персистентность, пакеты, дефы и рендер (lib 1.1.0–1.2.0)
 
 - **IDBFS `/home` уже встроен**: `worker.js` монтирует `FS.filesystems.IDBFS` в `/home`, подтягивает `syncfs(true)` перед каждой командой и сбрасывает `syncfs(false)` после записи. Файлы и `/home/tos_state.json` переживают перезагрузку страницы (IndexedDB origin `oxalpha.com`). После F5 `__oxalphaAgent.restorePersisted()` вернёт последний отчёт из `/home/tos_state.json`.
 - **Пакеты по требованию**: `await OxMachine.ensure("numpy", "pandas")`, алиасы `ensure("date")` (`python-dateutil`, `pytz`), `ensure("plot")` (`matplotlib`, `pandas`), `ensure("full")`. Внутри ТВП-документа — `await ensure("plot")` и затем `render_plot("график")`. Пакеты ставятся в MEMFS site-packages, поэтому после перезагрузки вызываются заново (из HTTP-кэша); `/home` при этом сохраняется. Тяжёлый `matplotlib` не грузится при старте.
 - **HTTP**: `await get(url)` / `await post(url, json)` в слотах, либо `OxMachine.http(...)` из консоли. Работает для внешних CORS-разрешённых URL; сайтовый `/api/chat` не трогается (нужны `X-CSRF-TOKEN`/Turnstile и гейт отправки).
 - **Библиотека `!def`**: хранится в `/home/tos_defs.py` как `!def`-блоки, автоматически подставляется перед каждым документом (после встроенного прелюда, до дефов модели), поэтому не раздувает запрос к модели. Консоль: `__oxalphaAgent.defs("list")`, `.defs("set", "!def f(x)\n    return x+1")`, `.defs("add", ...)`, `.defs("clear")`. Запрещены любые строки кроме `!def`-блоков.
-- **Мост в DOM**: в воркере **нет** `js.document`/`window`, поэтому `render()` / `render_plot()` шлют `{k:'render'}` через `OxMachine.onRender` в адаптер; адаптер рисует инлайновый блок `#oxa-render` над панелью `#oxa-bar` (текст или PNG, кнопки «скопировать»/«закрыть»). Плавающих окон нет.
+- **Мост в DOM**: в воркере **нет** `js.document`/`window`, поэтому все обращения к странице идут через главный поток:
+  - `render()` / `render_plot()` → `{k:'render'}` → `OxMachine.onRender` → инлайновый блок `#oxa-render` над панелью `#oxa-bar` (текст или PNG, кнопки «скопировать»/«закрыть»). Плавающих окон нет.
+  - Поиск / подсветка / заполнение (v1.2.0 + agent 3.3): `OxMachine.onDom(cb)` в адаптере; из ТВП-слотов доступны `await dom_find(selector, highlight=True)`, `await dom_fill(selector, value, highlight=True)`, `await dom_templates(data, selector=None, highlight=True)`, `await dom_clear()`. Запрос идёт вне `queue` (`{k:'domreq'}` → `{k:'domres'}`, таймаут 15 с), иначе слот заблокировал бы сам себя. Найденные элементы получают класс `.ox-dom-hit` (зелёный контур), `dom_clear()` снимает подсветку.
+  - **Темплейты**: `dom_templates({"name":"Вова"})` без селектора ищет `[data-ox-tpl]`, `.ox-tpl` и листовые элементы с `{{ключ}}`, подставляет значения из словаря машины (ненайденные ключи возвращаются в `missing`), для `input`/`textarea` пишет в `.value`, остальным — в `textContent`. HTML не инъектится. React может перезаписать заполненный текст при ререндере — это ожидаемо для текущего простого варианта.
+  - Из консоли: `__oxalphaAgent.dom('find', {selector:'h1'})`, `.dom('templates', {data:{...}})`, `.dom('fill', {selector:'...', value:'...'})`, `.dom('clear')`.
 
 ### Диагностический API адаптера
 
@@ -234,6 +238,7 @@ __oxalphaAgent.session()                       // текущая сессия и
 | `copyAllAnswers()` / `copyDOM()` | все ответы модели / диагностика + DOM страницы в буфер обмена |
 | `stateText()` / `paintBar()` | текст состояния inline-панели / принудительное обновление панели |
 | `ensure(...pkgs)` / `defs(op, text)` / `http(method, url, body, headers)` | пакеты / библиотека дефов / HTTP-хелпер машины |
+| `dom(op, payload)` | найти / подсветить / заполнить DOM или `{{ключ}}`-темплейты (`find`, `fill`, `templates`, `clear`) |
 | `fs()` / `readHome(path)` / `saveHome(path, text)` | список `/home` / чтение / запись |
 | `persistedState()` / `restorePersisted()` | прочитать / восстановить отчёт из `/home/tos_state.json` |
 | `render(content, title, mime)` | показать текст или PNG в инлайновой панели `#oxa-render` |
@@ -307,8 +312,8 @@ OxMachine.stop()               // остановить воркер
 
 ## 8. Файлы ветки
 
-- `ox-machine-lib.user.js` (v1.1.0) — изолированная машина (`OxMachine`: TVP, IDBFS `/home`, ensure, HTTP, defs, render, state).
-- `worker.js` — Pyodide-воркер: IDBFS `/home`, прелюда хелперов, команды `read/write/ensure/http/defs`, мост `render`.
-- `oxalpha-agent.user.js` (v3.2) — адаптер oxalpha: UTF-8 рефрейм, `localStorage`, ТВП, инлайновая панель и `#oxa-render`.
+- `ox-machine-lib.user.js` (v1.2.0) — изолированная машина (`OxMachine`: TVP, IDBFS `/home`, ensure, HTTP, defs, render, DOM, state).
+- `worker.js` — Pyodide-воркер: IDBFS `/home`, прелюда хелперов, команды `read/write/ensure/http/defs`, мосты `render` и `domreq`/`domres`.
+- `oxalpha-agent.user.js` (v3.3) — адаптер oxalpha: UTF-8 рефрейм, `localStorage`, ТВП, инлайновая панель, `#oxa-render`, `.ox-dom-hit`.
 - `README-TOS2.md` — эта документация.
 - Прочие файлы (`runner_tamperos.py`, `hxbrowser/`, `test/`, `tools/`, `tamperos.user.js`) — не изменены относительно `main`.

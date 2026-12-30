@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         oxalpha.com — UTF-8 fix + TVP harness
 // @namespace    oxalpha
-// @version      3.2
-// @description  Port of TamperOS 0.4.7 TVP harness with inline status bar above composer, no floating windows or fetch capture: UTF-8/SSE fix, localStorage answer source, Pyodide machine via OxMachine (IDBFS /home, ensure/packages, HTTP, reusable !def library, render bridge), fullReport, Continue stitching, DONE/Итог, session log, console commands, delivery check with report preservation on 429/limit.
+// @version      3.3
+// @description  Port of TamperOS 0.4.7 TVP harness with inline status bar above composer, no floating windows or fetch capture: UTF-8/SSE fix, localStorage answer source, Pyodide machine via OxMachine (IDBFS /home, ensure/packages, HTTP, reusable !def library, render bridge, DOM find/highlight/templates), fullReport, Continue stitching, DONE/Итог, session log, console commands, delivery check with report preservation on 429/limit.
 // @updateURL    https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos2/oxalpha-agent.user.js
 // @downloadURL  https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos2/oxalpha-agent.user.js
 // @match        *://oxalpha.com/*
@@ -746,7 +746,9 @@
         return '';
       });
     },
-    render: (content, title, mime) => (W.OxMachine && W.OxMachine.render) ? W.OxMachine.render(content, title, mime) : null
+    render: (content, title, mime) => (W.OxMachine && W.OxMachine.render) ? W.OxMachine.render(content, title, mime) : null,
+    // DOM-мост из консоли: api.dom('find', {selector:'h1'}), api.dom('templates', {data:{...}}), api.dom('clear')
+    dom: (op, payload) => domOp({op: op || 'find', payload: payload || {}})
   });
   W.__oxalphaAgent = api;
 
@@ -774,7 +776,8 @@
     '#oxa-render .hd button{background:transparent;color:#e8ecf4;border:1px solid #3b4255;border-radius:5px;' +
     'min-width:22px;height:22px;cursor:pointer;font:12px/1 sans-serif}' +
     '#oxa-render .body{overflow:auto;white-space:pre-wrap;word-break:break-word;margin:0}' +
-    '#oxa-render img{max-width:100%;max-height:260px;object-fit:contain}';
+    '#oxa-render img{max-width:100%;max-height:260px;object-fit:contain}' +
+    '.ox-dom-hit{outline:2px solid #3b9c6b!important;outline-offset:2px;background:rgba(59,156,107,.12)!important}';
   const STATE_HINT = {
     'готов к отправке': 'Ответ готов и ждёт отправки: ↥ отправить в чат, ⤓ вставить в поле',
     'отправка…': 'Ответ в стадии отправки: ждём подтверждения доставки в chattest_chats',
@@ -864,6 +867,74 @@
       bd.appendChild(pre);
     }
   }
+  // Простой DOM-мост «пока что»: найти и подсветить, заполнить по селектору,
+  // подставить {{ключ}} в темплейтах данными из машины. HTML не инъектим — только textContent/value.
+  let domHits = [];
+  function domMark(el) {
+    el.classList.add('ox-dom-hit');
+    if (domHits.indexOf(el) < 0) domHits.push(el);
+  }
+  function domInfo(el) {
+    return {
+      tag: el.tagName, id: el.id || '', cls: String(el.className || '').slice(0, 120),
+      text: String(el.textContent || '').trim().slice(0, 300),
+      value: ('value' in el && typeof el.value === 'string') ? el.value.slice(0, 300) : undefined,
+      attrs: Array.from(el.attributes || []).slice(0, 12).map((a) => a.name + '=' + a.value.slice(0, 120))
+    };
+  }
+  function domOp(msg) {
+    const p = (msg && msg.payload) || {};
+    const op = String((msg && msg.op) || 'find');
+    if (op === 'clear') {
+      const n = domHits.length;
+      domHits.forEach((e) => { try { e.classList.remove('ox-dom-hit'); } catch (_) {} });
+      domHits = [];
+      return {ok: true, cleared: n};
+    }
+    let nodes = [];
+    const sel = String(p.selector || '').trim();
+    if (op === 'templates' && !sel) {
+      try { nodes = Array.from(document.querySelectorAll('[data-ox-tpl], .ox-tpl')).slice(0, 200); } catch (_) {}
+      if (!nodes.length && document.body) {
+        for (const el of document.body.querySelectorAll('*')) {
+          if (nodes.length >= 200) break;
+          if (!el.children.length && /\{\{\s*[\w.\-]+\s*\}\}/.test(el.textContent || '')) nodes.push(el);
+        }
+      }
+    } else {
+      if (!sel) return {ok: false, error: 'пустой селектор'};
+      try { nodes = Array.from(document.querySelectorAll(sel)).slice(0, 200); }
+      catch (e) { return {ok: false, error: 'плохой селектор: ' + e.message}; }
+    }
+    const hi = p.highlight !== false;
+    const data = (p.data && typeof p.data === 'object') ? p.data : {};
+    const missing = new Set(), items = [], changed = [];
+    for (const el of nodes) {
+      if (hi) domMark(el);
+      const isVal = ('value' in el && typeof el.value === 'string');
+      if (op === 'fill') {
+        const v = String(p.value == null ? '' : p.value);
+        if (isVal) el.value = v; else el.textContent = v;
+        items.push(domInfo(el)); changed.push(1);
+      } else if (op === 'templates') {
+        const src = isVal ? el.value : String(el.textContent || '');
+        const keys = [];
+        const out = src.replace(/\{\{\s*([\w.\-]+)\s*\}\}/g, (m, k) => {
+          keys.push(k);
+          if (!(k in data)) { missing.add(k); return m; }
+          const v = data[k];
+          return v == null ? '' : (typeof v === 'object' ? JSON.stringify(v) : String(v));
+        });
+        if (keys.length && out !== src) {
+          if (isVal) el.value = out; else el.textContent = out;
+          items.push(Object.assign(domInfo(el), {keys})); changed.push(1);
+        }
+      } else {
+        items.push(domInfo(el));
+      }
+    }
+    return {ok: true, op, count: nodes.length, changed: changed.length, missing: Array.from(missing), items};
+  }
   function attachBar() {
     blockSiteSend();
     if (!document.getElementById('oxa-bar-css')) {
@@ -906,6 +977,7 @@
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', ui, {once: true}); else ui();
   if (W.OxMachine && W.OxMachine.onStatus) W.OxMachine.onStatus(paintBar);
   if (W.OxMachine && W.OxMachine.onRender) W.OxMachine.onRender(drawRender);
-  log('installed v3.2 (OxMachine 1.1.0: IDBFS /home + state, ensure/packages, HTTP, !def library, render bridge; auto-send=' + loop.send + ')');
+  if (W.OxMachine && W.OxMachine.onDom) W.OxMachine.onDom(domOp);
+  log('installed v3.3 (OxMachine 1.2.0: DOM find/highlight/fill/templates bridge, auto-send=' + loop.send + ')');
   tick();
 })();

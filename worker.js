@@ -14,7 +14,9 @@
 //                  {k:'http', id, method, url, body, headers}  HTTP-запрос через pyfetch
 //                  {k:'defs', id, op, text}   библиотека !def в /home/tos_defs.py (list/set/add/clear)
 //   worker → main: {k:'ready', version} | {k:'slot', t, table, n} | {k:'slotend'}
-//                  {k:'render', content, title, mime} | {k:'done', id, ...} | {k:'fail', id, error}
+//                  {k:'render', content, title, mime} | {k:'domreq', id, op, payload}
+//                  {k:'done', id, ...} | {k:'fail', id, error}
+//   main → worker: {k:'domres', id, result}   (ответ на domreq, вне очереди команд)
 'use strict';
 const PYODIDE_URL = 'https://cdn.jsdelivr.net/pyodide/v0.27.2/full/';
 const HOME = '/home';
@@ -42,7 +44,19 @@ const TOS_PRELUDE = [
   '    buf = io.BytesIO()',
   '    plt.savefig(buf, format="png", bbox_inches="tight")',
   '    plt.close("all")',
-  '    js.tos_render(_json.dumps({"content": base64.b64encode(buf.getvalue()).decode("ascii"), "title": str(title), "mime": "image/png"}))'
+  '    js.tos_render(_json.dumps({"content": base64.b64encode(buf.getvalue()).decode("ascii"), "title": str(title), "mime": "image/png"}))',
+  '!def async dom_find(selector, highlight=True)',
+  '    import json as _json, js',
+  '    return _json.loads(await js.tos_dom("find", _json.dumps({"selector": str(selector), "highlight": bool(highlight)})))',
+  '!def async dom_fill(selector, value, highlight=True)',
+  '    import json as _json, js',
+  '    return _json.loads(await js.tos_dom("fill", _json.dumps({"selector": str(selector), "value": str(value), "highlight": bool(highlight)})))',
+  '!def async dom_templates(data, selector=None, highlight=True)',
+  '    import json as _json, js',
+  '    return _json.loads(await js.tos_dom("templates", _json.dumps({"data": data, "selector": selector, "highlight": bool(highlight)})))',
+  '!def async dom_clear()',
+  '    import json as _json, js',
+  '    return _json.loads(await js.tos_dom("clear", "{}"))'
 ].join('\n');
 
 let py = null, ib = null, ready = null, hxBoot = null, HXZIP = null;
@@ -104,6 +118,20 @@ self.tos_render = (s) => {
   try { p = JSON.parse(s); } catch (_) { p = {content: String(s)}; }
   postMessage({k: 'render', content: p.content, title: p.title || '', mime: p.mime || 'text/plain'});
 };
+// Запрос к DOM главной страницы: воркер не имеет document, поэтому просим адаптер найти / подсветить / заполнить.
+// Идёт мимо queue команд, иначе слот, ждущий ответа, заблокировал бы сам себя.
+let domSeq = 0;
+const domWaiting = new Map();
+self.tos_dom = (op, payload) => new Promise((resolve) => {
+  const id = ++domSeq;
+  let p = {};
+  try { p = JSON.parse(payload); } catch (_) {}
+  const t = setTimeout(() => {
+    if (domWaiting.delete(id)) resolve(JSON.stringify({ok: false, error: 'DOM: таймаут 15 с'}));
+  }, 15000);
+  domWaiting.set(id, (r) => { clearTimeout(t); resolve(JSON.stringify(r)); });
+  postMessage({k: 'domreq', id, op: String(op), payload: p});
+});
 const PKG_ALIAS = {
   date: ['python-dateutil', 'pytz'],
   plot: ['matplotlib', 'pandas'],
@@ -374,6 +402,11 @@ let queue = Promise.resolve();
 self.onmessage = (e) => {
   const m = e.data;
   if (m.k === 'init') { ready = boot(m).catch((err) => postMessage({k: 'bootfail', error: String(err)})); return; }
+  if (m.k === 'domres') {
+    const cb = domWaiting.get(m.id);
+    if (cb) { domWaiting.delete(m.id); cb(m.result || {ok: false, error: 'DOM: пустой ответ'}); }
+    return;
+  }
   queue = queue.then(async () => {
     await ready;
     try {
