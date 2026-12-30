@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         oxalpha.com — UTF-8 fix + TVP harness
 // @namespace    oxalpha
-// @version      2.8.6
+// @version      2.9
 // @description  Port of TamperOS 0.4.7 TVP harness with inline status bar above composer, no floating windows or fetch capture: UTF-8/SSE fix, localStorage answer source, Pyodide machine via OxMachine, fullReport, Continue stitching, DONE/Итог, session log, console commands, delivery check with report preservation on 429/limit.
 // @updateURL    https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos2/oxalpha-agent.user.js
 // @downloadURL  https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos2/oxalpha-agent.user.js
@@ -19,7 +19,7 @@
   const W = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
   const log = (m) => console.log('[oxalpha-agent]', m);
   const stats = {responses: 0, chunksIn: 0, chunksOut: 0, replacementChars: 0, answers: 0, tvpRuns: 0, debounced: 0};
-  const loop = {on: false, busy: false, sending: false, goal: '', send: false, steps: 0, reminds: 0, cont: null, seen: '', status: 'не запущена', lastPrompt: '', lastDoc: '', lastReport: '', pendingReport: '', awaiting: false, lastError: null};
+  const loop = {on: false, busy: false, sending: false, hook: false, goal: '', send: false, steps: 0, reminds: 0, cont: null, seen: '', status: 'не запущена', lastPrompt: '', lastDoc: '', lastReport: '', pendingReport: '', awaiting: false, lastError: null};
   let sess = null;
 
   // ---- 1. Root-cause UTF-8 / SSE fix for /api/chat (unchanged, proven) ----
@@ -336,6 +336,7 @@
           (m.content === sentText || m.content.slice(0, 120) === head));
         if (hit) {
           loop.lastError = null; W.__oxalphaAgent.lastError = null;
+          loop.pendingReport = '';   // доставлено — повторный отчёт из страховки не нужен
           if (opts.consumeReport) { loop.lastReport = ''; W.__oxalphaAgent.lastResult = null; loop.awaiting = true; }
           sLog('note', {text: `доставка подтверждена: ${opts.what}`});
           paintBar();
@@ -351,9 +352,34 @@
       W.setTimeout(check, 150);
     });
   }
+  // Единая точка отправки: один Enter, проверка доставки, сохранение при ошибке
+  function submitText(text, opts) {
+    const before = chatState();
+    const ok = paste(text, true);
+    if (!ok) return Promise.resolve('поле ввода не найдено');
+    loop.pendingReport = opts.pendingReport || text;
+    loop.lastError = null; api.lastError = null;
+    loop.sending = true; paintBar();
+    return watchDelivery(text, before, {
+      consumeReport: opts.consumeReport !== false,
+      pendingReport: loop.pendingReport,
+      what: opts.what || 'отчёт'
+    }).finally(() => { loop.sending = false; paintBar(); });
+  }
+  // Хук: после вычисления склеить отчёт машины + текст, который пользователь набрал в поле
+  function onReportReady() {
+    const rep = api.report();
+    if (!rep || loop.sending || captchaVisible()) return;
+    const userText = readInput().trim();
+    if (!userText) { barNote('хук: поле пустое, отчёт ждёт ↥'); return; }
+    const combined = rep + '\n\n' + userText;
+    submitText(combined, {pendingReport: combined, what: 'отчёт + вопрос'})
+      .then((m) => barNote('хук: ' + m));
+  }
   async function tlStep(text, how) {
     if (loop.busy) return;
     loop.busy = true;
+    let hookFired = false;
     sLog('reply', {how, text});
     try {
       let doc = extractDoc(text), source = 'localStorage';
@@ -384,7 +410,7 @@
       if (!r.ok) { sStatus('прогон не удался: ' + r.error); return; }
       W.__oxalphaAgent.lastResult = r.result || null;
       const rep = fullReport(r.result, source, doc);
-      loop.lastReport = rep; loop.pendingReport = ''; loop.awaiting = false;
+      loop.lastReport = rep; loop.pendingReport = ''; loop.awaiting = false; hookFired = true;
       loop.lastError = null; W.__oxalphaAgent.lastError = null;
       loop.steps++;
       const total = (r.result.summary.match(/total: [^\n]*/) || [''])[0];
@@ -399,7 +425,10 @@
       }
       if (loop.steps >= 15) { loop.on = false; sStatus('15 шагов подряд: результат в консоли, «дальше» отправит'); }
     } catch (e) { sStatus('💥 ' + (e.message || e)); }
-    finally { loop.busy = false; }
+    finally {
+      loop.busy = false;
+      if (loop.hook && hookFired) W.setTimeout(onReportReady, 0);
+    }
   }
   const TL_MAX_CONT = 3;
   async function tlReply(text, how) {
@@ -530,17 +559,16 @@
       const rep = api.report();
       if (!rep) return Promise.resolve(idle('машина пустая: отчёта ещё нет'));
       if (immediately !== true) return Promise.resolve(paste(rep, false) ? 'отчёт в поле ввода' : 'поле ввода не найдено');
-      const before = chatState();
-      const ok = paste(rep, true);
-      if (!ok) return Promise.resolve('поле ввода не найдено');
-      loop.pendingReport = rep;
-      loop.lastError = null; api.lastError = null;
-      loop.sending = true; paintBar();
       // Потребить отчёт и перейти в «пустая» только после подтверждения доставки
-      return watchDelivery(rep, before, {consumeReport: true, pendingReport: rep, what: 'отчёт'})
-        .finally(() => { loop.sending = false; paintBar(); });
+      return submitText(rep, {pendingReport: rep, what: 'отчёт'});
     },
     stop: () => { loop.on = false; sStatus('остановлено вручную'); },
+    // Неблокирующий режим: после вычисления отправить отчёт + текст из поля одним сообщением
+    setHook: (on) => {
+      loop.hook = on === true;
+      sStatus(loop.hook ? 'хук включён: после цикла отправить отчёт + текст из поля' : 'хук выключен: ручная отправка');
+      return loop.hook;
+    },
     // Принудительно снять блокировку интерфейса (если задача зависла / отправка не подтвердилась)
     unlock: () => {
       loop.sending = false; loop.awaiting = false; loop.busy = false;
@@ -617,8 +645,10 @@
     'ждёт': 'Ожидание ответа модели или запуска'
   };
   let noteTimer = 0;
-  // Задача ушла / считается: блокируем действия харнесса, чтобы не перезаписать поле и не дублировать отправку
+  // Задача ушла / считается: блокируем действия харнесса, чтобы не перезаписать поле и не дублировать отправку.
+  // В режиме хука поле свободно для набора; блокируется только момент самой отправки.
   function uiLocked() {
+    if (loop.hook) return !!loop.sending;
     const st = W.OxMachine && W.OxMachine.status(), s = (st && st.state) || '';
     return !!(loop.sending || loop.awaiting || loop.busy || /считает|загрузка|перезапуск/i.test(s));
   }
@@ -639,7 +669,10 @@
     const t = stateText(), el = b.querySelector('.st'), locked = uiLocked();
     if (el) {
       if (el.textContent !== 'состояние: ' + t) el.textContent = 'состояние: ' + t;
-      if (STATE_HINT[t]) el.title = STATE_HINT[t] + (locked ? ' · заблокировано, пока задача выполняется (⟳ / __oxalphaAgent.unlock() снимает)' : '');
+      const hint = (loop.hook && t === 'готов к отправке')
+        ? 'Хук включён: набери вопрос в поле — после вычисления отчёт + вопрос уйдут одним сообщением'
+        : STATE_HINT[t];
+      if (hint) el.title = hint + (locked ? ' · заблокировано, пока задача выполняется (⟳ / __oxalphaAgent.unlock() снимает)' : '');
     }
     ['insert', 'insert-send', 'start'].forEach((a) => {
       const btn = b.querySelector('button[data-act="' + a + '"]');
@@ -692,6 +725,6 @@
   const ui = () => { try { attachBar(); } catch (e) { log('UI: ' + e); } };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', ui, {once: true}); else ui();
   if (W.OxMachine && W.OxMachine.onStatus) W.OxMachine.onStatus(paintBar);
-  log('installed v2.8.6 (UI lock while task in flight, single Enter dispatch, auto-send=' + loop.send + ')');
+  log('installed v2.9 (UI lock / optional non-blocking hook, single Enter dispatch, auto-send=' + loop.send + ')');
   tick();
 })();
