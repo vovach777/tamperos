@@ -22,6 +22,10 @@ Tampermonkey-скрипт — харнесс на любом сайте чата
   `node_r8.cjs` (воркер: Раунд 8, /home, zip, hx, таймауты), `vos_node.cjs` (машина vos.js), `home_persist.cjs` (/home после F5 и при двух вкладках),
   `e2e_jsdom.cjs` (мост, окно, петли), `busy_page.cjs`, `idle_cost.cjs <скрипт> [секунд]` (работа в простое).
 
+## 0.5.2 (ветка tos3): две починки машины vos.js
+- Запись файла поверх существующего (`{k:'write'}`) перезаписывает его, а не отвечает `EEXIST`.
+- Ядро Python вышло (`os._exit`, падение) — следующая ячейка поднимает новое ядро, а не отвечает `EEXIST: /root/.tos/cells.py`.
+
 ## 0.5.1 (ветка tos3): ячейки Python в машине vos.js
 Всё за тем же выключателем «ТамперОС: машина vos.js», он выключен по умолчанию; ячейки Pyodide и прогон ТВП — как были.
 - `MACH.vos.cell(code, {timeout})` → `{ok, done, value, out, err, ms}`, `done`: `ok` / `error` / `interrupted`.

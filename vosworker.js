@@ -86,7 +86,7 @@ function kernStart() {
   let readyNow;
   k.ready = new Promise((res, rej) => { readyNow = res; k.fail = rej; });
   mkdirs(HOME + '/.tos/x');
-  fs.writeFile(HOME + '/.tos/cells.py', new TextEncoder().encode(CELLS), 0o644);
+  put(HOME + '/.tos/cells.py', new TextEncoder().encode(CELLS), 0o644);   // второе ядро после выхода первого: файл уже есть
   const dec = new TextDecoder();
   const io = {rows: 24, cols: 200, ready: () => null, write(bytes) {
     k.buf += dec.decode(bytes, {stream: true});
@@ -166,6 +166,11 @@ const clean = (p) => {
   if (s.split('/').includes('..')) throw new Error('плохой путь: ' + p);
   return s.startsWith('/') ? s : HOME + '/' + s;
 };
+// MemFs.writeFile только создаёт файл (на существующем — EEXIST): перезапись = удалить и создать заново.
+function put(p, data, mode) {
+  try { fs.unlink(p); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+  fs.writeFile(p, data, mode);
+}
 function mkdirs(p) {
   for (let i = p.indexOf('/', 1); i > 0; i = p.indexOf('/', i + 1))
     try { fs.mkdir(p.slice(0, i)); } catch (e) { if (e.code !== 'EEXIST') throw e; }
@@ -181,7 +186,7 @@ self.onmessage = async (e) => {
     if (m.k === 'cmd') r = await cmd(m.line, m.cwd);
     else if (m.k === 'cell') r = await cell(m.code);
     else if (m.k === 'intr') { if (kern) kern.core.feedTerminal(new Uint8Array([3])); r = {}; }
-    else if (m.k === 'write') { const p = clean(m.path); mkdirs(p); fs.writeFile(p, new Uint8Array(m.data), 0o644); r = {path: p}; }
+    else if (m.k === 'write') { const p = clean(m.path); mkdirs(p); put(p, new Uint8Array(m.data), 0o644); r = {path: p}; }
     else if (m.k === 'read') { const p = clean(m.path); r = {path: p, text: new TextDecoder().decode(fs.readFile(p))}; }
     else if (m.k === 'ls') { const p = clean(m.path || HOME); r = {path: p, files: fs.readdir(p).map((e) => (e.isDirectory() ? e.name + '/' : e.name))}; }
     else throw new Error('неизвестная команда ' + m.k);

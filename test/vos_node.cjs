@@ -58,6 +58,14 @@ if (!isMainThread) {
     t('0x03 прервал бесконечный цикл: ' + p6.done, p6.done === 'interrupted');
     const p7 = await call({ k: 'cell', code: 'x' });
     t('после прерывания ядро живо: x = ' + p7.value, p7.value === '42');
+    // перезапись файла и новое ядро после выхода старого
+    await call({ k: 'write', path: 'w.txt', data: new TextEncoder().encode('один').buffer });
+    const w2 = await call({ k: 'write', path: 'w.txt', data: new TextEncoder().encode('два').buffer });
+    const w3 = await call({ k: 'read', path: 'w.txt' });
+    t('write поверх существующего файла: ' + (w2.k === 'done' ? w3.text : w2.error), w2.k === 'done' && w3.text === 'два');
+    const q1 = await call({ k: 'cell', code: 'import os; os._exit(3)' });
+    const q2 = await call({ k: 'cell', code: '2' });
+    t(`ядро вышло (${q1.done}: ${(q1.err || '').trim()}), следующая ячейка поднимает новое: ${q2.k === 'done' ? q2.value : q2.error}`, q1.done === 'error' && q2.k === 'done' && q2.value === '2');
     console.log(ok ? 'VOS OK' : 'VOS FAIL');
     process.exit(ok ? 0 : 1);
   })();
