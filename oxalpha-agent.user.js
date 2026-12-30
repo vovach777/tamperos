@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         oxalpha.com — UTF-8 fix + TVP harness
 // @namespace    oxalpha
-// @version      3.0
+// @version      3.1
 // @description  Port of TamperOS 0.4.7 TVP harness with inline status bar above composer, no floating windows or fetch capture: UTF-8/SSE fix, localStorage answer source, Pyodide machine via OxMachine, fullReport, Continue stitching, DONE/Итог, session log, console commands, delivery check with report preservation on 429/limit.
 // @updateURL    https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos2/oxalpha-agent.user.js
 // @downloadURL  https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos2/oxalpha-agent.user.js
@@ -19,7 +19,7 @@
   const W = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
   const log = (m) => console.log('[oxalpha-agent]', m);
   const stats = {responses: 0, chunksIn: 0, chunksOut: 0, replacementChars: 0, answers: 0, tvpRuns: 0, debounced: 0};
-  const loop = {on: false, busy: false, sending: false, hook: false, queued: '', queueOpts: null, goal: '', send: false, steps: 0, reminds: 0, cont: null, seen: '', status: 'не запущена', lastPrompt: '', lastDoc: '', lastReport: '', pendingReport: '', awaiting: false, lastError: null};
+  const loop = {on: false, busy: false, sending: false, hook: false, queued: '', queueOpts: null, reportBase: 0, goal: '', send: false, steps: 0, reminds: 0, cont: null, seen: '', status: 'не запущена', lastPrompt: '', lastDoc: '', lastReport: '', pendingReport: '', awaiting: false, lastError: null};
   let sess = null;
 
   // ---- 1. Root-cause UTF-8 / SSE fix for /api/chat (unchanged, proven) ----
@@ -359,9 +359,16 @@
     try { if (document.querySelector('.stop-btn')) return true; } catch (_) {}
     return false;
   }
-  function busyGate() {
+  function machineBusy() {
     const st = W.OxMachine && W.OxMachine.status(), s = (st && st.state) || '';
-    return !!(loop.sending || loop.awaiting || loop.busy || siteBusy() || /считает|загрузка|перезапуск/i.test(s));
+    return /считает|загрузка|перезапуск/i.test(s);
+  }
+  // Готовый отчёт и нет отправки в полёте → ручная отправка кнопкой всегда разрешена
+  const manualReady = () => !!loop.lastReport && !loop.sending && !loop.awaiting && !loop.busy && !machineBusy() && !captchaVisible();
+  function busyGate() {
+    if (loop.sending) return true;
+    if (manualReady()) return false;
+    return !!(loop.awaiting || loop.busy || siteBusy() || machineBusy());
   }
   const modelIdle = () => !busyGate() && !captchaVisible();
   let siteSendBlocked = false, gateNoteAt = 0;
@@ -430,13 +437,14 @@
       barNote(m);
     });
   }
-  // Хук: после вычисления склеить отчёт машины + текст, который пользователь набрал в поле
+  // Хук вставки: после вычисления кладёт в поле отчёт (+ набранный вопрос), НЕ отправляет сам.
+  // Отправку делает пользователь кнопкой сайта / ↥ — это реальный жест, капча не триггерится.
   function onReportReady() {
     const rep = api.report();
     if (!rep || loop.sending || captchaVisible()) return;
     const userText = readInput().trim();
-    if (!userText) { barNote('хук: поле пустое, отчёт ждёт ↥'); return; }
-    enqueueSend(rep + '\n\n' + userText, {what: 'отчёт + вопрос'});
+    const combined = dedupeSend(rep + (userText ? '\n\n' + userText : ''));
+    if (setInput(combined)) barNote('хук: отчёт' + (userText ? ' + вопрос' : '') + ' в поле, нажми «Отправить»');
   }
   async function tlStep(text, how) {
     if (loop.busy) return;
@@ -473,6 +481,7 @@
       W.__oxalphaAgent.lastResult = r.result || null;
       const rep = fullReport(r.result, source, doc);
       loop.lastReport = rep; loop.pendingReport = ''; loop.awaiting = false; hookFired = true;
+      const cs = chatState(); loop.reportBase = cs ? cs.msgs.length : 0;
       loop.lastError = null; W.__oxalphaAgent.lastError = null;
       loop.steps++;
       const total = (r.result.summary.match(/total: [^\n]*/) || [''])[0];
@@ -540,6 +549,21 @@
       const raw = W.localStorage.getItem('chattest_chats') || '';
       if (raw !== seen) {
         seen = raw;
+        // Ручная отправка отчёта пользователем (Enter / кнопка сайта): потребить отчёт, как при watchDelivery
+        if (loop.lastReport) {
+          const c = chatState();
+          const tail = (c && loop.reportBase) ? c.msgs.slice(loop.reportBase) : [];
+          const head = loop.lastReport.slice(0, 80);
+          const sent = tail.some((m) => m && m.role === 'user' && typeof m.content === 'string' &&
+            (m.content === loop.lastReport || m.content.indexOf(head) >= 0 ||
+             (m.content.length > 80 && loop.lastReport.indexOf(m.content.slice(0, 80)) >= 0)));
+          if (sent) {
+            loop.lastReport = ''; loop.pendingReport = ''; W.__oxalphaAgent.lastResult = null;
+            loop.awaiting = true; loop.lastError = null; W.__oxalphaAgent.lastError = null;
+            sLog('note', {text: 'ручная отправка отчёта подтверждена в chattest_chats'});
+            paintBar();
+          }
+        }
         const em = lastErrorMsg();
         if (em) handleTransportError(em);
         const text = lastAnswerRaw();
@@ -622,15 +646,17 @@
       const rep = api.report();
       if (!rep) return Promise.resolve(idle('машина пустая: отчёта ещё нет'));
       if (immediately !== true) return Promise.resolve(paste(rep, false) ? 'отчёт в поле ввода' : 'поле ввода не найдено');
-      // Уходит только когда модель ждёт; повторные копии схлопываются в одно сообщение
-      enqueueSend(rep, {pendingReport: rep, what: 'отчёт'});
+      // Если хук уже вставил отчёт (+ вопрос) в поле — отправляем содержимое поля, не перезаписывая
+      const cur = readInput().trim(), hasReport = cur && rep && cur.indexOf(rep.slice(0, 80)) >= 0;
+      const payload = hasReport ? dedupeSend(cur) : rep;
+      enqueueSend(payload, {pendingReport: rep, what: hasReport ? 'отчёт + вопрос' : 'отчёт'});
       return Promise.resolve(loop.queued || 'отчёт поставлен в очередь: жду модель');
     },
     stop: () => { loop.on = false; sStatus('остановлено вручную'); },
     // Неблокирующий режим: после вычисления отправить отчёт + текст из поля одним сообщением
     setHook: (on) => {
       loop.hook = on === true;
-      sStatus(loop.hook ? 'хук включён: после цикла отправить отчёт + текст из поля' : 'хук выключен: ручная отправка');
+      sStatus(loop.hook ? 'хук включён: после цикла вставить отчёт + текст из поля, отправит пользователь' : 'хук выключен: ручная отправка');
       return loop.hook;
     },
     // Принудительно снять блокировку интерфейса (если задача зависла / отправка не подтвердилась)
@@ -711,7 +737,11 @@
   let noteTimer = 0;
   // Задача ушла / считается: блокируем действия харнесса, чтобы не перезаписать поле и не дублировать отправку.
   // В режиме хука поле свободно для набора; блокируется только момент самой отправки.
-  function uiLocked() { return loop.hook ? (!!loop.sending || siteBusy()) : busyGate(); }
+  function uiLocked() {
+    if (loop.sending) return true;
+    if (manualReady()) return false;
+    return loop.hook ? siteBusy() : busyGate();
+  }
   function stateText() {
     const st = W.OxMachine && W.OxMachine.status(), s = (st && st.state) || '';
     if (captchaVisible()) return 'капча';
@@ -730,7 +760,7 @@
     if (el) {
       if (el.textContent !== 'состояние: ' + t) el.textContent = 'состояние: ' + t;
       const hint = (loop.hook && t === 'готов к отправке')
-        ? 'Хук включён: набери вопрос в поле — после вычисления отчёт + вопрос уйдут одним сообщением'
+        ? 'Хук вставил отчёт (+ твой вопрос) в поле — нажми «Отправить»'
         : STATE_HINT[t];
       if (hint) el.title = hint + (locked ? ' · заблокировано, пока задача выполняется (⟳ / __oxalphaAgent.unlock() снимает)' : '');
     }
@@ -786,6 +816,6 @@
   const ui = () => { try { attachBar(); } catch (e) { log('UI: ' + e); } };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', ui, {once: true}); else ui();
   if (W.OxMachine && W.OxMachine.onStatus) W.OxMachine.onStatus(paintBar);
-  log('installed v3.0 (site-send gate, idle-only queue with dedupe, hook, auto-send=' + loop.send + ')');
+  log('installed v3.1 (hook inserts report+question, manual send always unlocked on ready, auto-send=' + loop.send + ')');
   tick();
 })();
