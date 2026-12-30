@@ -55,10 +55,10 @@ oxalpha.com /chat
 
 1. Chrome: `chrome://extensions` → Tampermonkey → «Сведения» → включить **«Разрешить пользовательские скрипты»**.
 2. Отключить старые скрипты: `tamperos.user.js`, `oxalpha-utf8-fix.user.js`, `tamperos-copy.user.js`, `oxalpha-agent.user.js` / `ox-machine-lib.user.js` из прошлых экспериментов, чтобы не было двух окон и двойного перехвата.
-3. Установить **оба** скрипта с `tos2` (порядок не важен):
-   - `https://raw.githubusercontent.com/vovach777/tamperos/tos2/ox-machine-lib.user.js`
-   - `https://raw.githubusercontent.com/vovach777/tamperos/tos2/oxalpha-agent.user.js`
-   В шапке обоих прописаны `@updateURL` и `@downloadURL` на эти же raw-файлы `tos2`, поэтому обновления приходят из git даже если скрипт когда-то был вставлен копипастой. Если версия в панели не меняется: Tampermonkey → «Управление скриптами» → «Проверить обновления» (или переустановить по raw-ссылке), затем обновить вкладку чата. Текущая версия видна в консоли: `[oxalpha-agent] installed v2.8.2` и `document.documentElement.dataset.oxagent === "3"`.
+3. Установить **оба** скрипта с `tos2` (порядок не важен, канонический путь `/refs/heads/tos2/` без кэша ветки):
+   - `https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos2/ox-machine-lib.user.js`
+   - `https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos2/oxalpha-agent.user.js`
+   В шапке обоих прописаны `@updateURL` и `@downloadURL` на эти же raw-файлы, поэтому обновления приходят из git даже если скрипт когда-то был вставлен копипастой. Если версия в панели не меняется: Tampermonkey → «Управление скриптами» → «Проверить обновления» (или переустановить по raw-ссылке), затем обновить вкладку чата. Текущая версия видна в консоли: `[oxalpha-agent] installed v2.8.3` и `document.documentElement.dataset.oxagent === "3"`.
 4. Перезагрузить `https://oxalpha.com/chat`.
 5. Проверить консоль (F12):
    ```
