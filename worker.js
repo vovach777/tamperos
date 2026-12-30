@@ -31,7 +31,11 @@ const DEFS_FILE = HOME + '/tos_defs.py';
 const TOS_PRELUDE = [
   '!def async ensure(*names)',
   '    import json as _json, js',
-  '    return _json.loads(await js.tos_ensure(list(names)))',
+  '    r = _json.loads(await js.tos_ensure(list(names)))',
+  '    bad = [x for x in (r.get("installed") or []) if not x.get("ok")]',
+  '    if r.get("error") or bad:',
+  '        raise RuntimeError("ensure не установил: " + str(r.get("error") or bad))',
+  '    return r',
   '!def async get(url, headers=None)',
   '    import json as _json, js',
   '    return _json.loads(await js.tos_http("GET", url, None, headers))',
@@ -146,10 +150,29 @@ async function ensurePackages(names) {
   const flat = [];
   for (const x of list) for (const y of (PKG_ALIAS[x] || [x])) if (!flat.includes(y)) flat.push(y);
   if (!flat.length) return {installed: []};
-  await py.loadPackage('micropip');
-  const r = toJs(await py.globals.get('_tos_ensure')(flat));
-  for (const x of r) if (x.ok) installedPkgs.add(x.name);
-  return {installed: r};
+  const out = [];
+  for (const p of flat) {
+    if (installedPkgs.has(p)) { out.push({name: p, ok: true, via: 'кэш'}); continue; }
+    let via = '', err = '';
+    try {
+      // Встроенные пакеты Pyodide (numpy, pandas, matplotlib, scipy, sqlite3…)
+      await py.loadPackage(p);
+      via = 'pyodide';
+    } catch (e1) {
+      err = String(e1 && e1.message || e1);
+      try {
+        // Чистые wheel-пакеты PyPI (python-dateutil, pytz, regex…)
+        await py.loadPackage('micropip');
+        await py.runPythonAsync('import micropip\nawait micropip.install(' + JSON.stringify(p) + ')');
+        via = 'micropip';
+      } catch (e2) {
+        err += ' | ' + String(e2 && e2.message || e2);
+      }
+    }
+    if (via) { installedPkgs.add(p); out.push({name: p, ok: true, via}); }
+    else out.push({name: p, ok: false, error: err});
+  }
+  return {installed: out};
 }
 self.tos_ensure = async (names) => {
   try { return JSON.stringify(await ensurePackages(names)); }

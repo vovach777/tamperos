@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         oxalpha.com — UTF-8 fix + TVP harness
 // @namespace    oxalpha
-// @version      3.6.5
+// @version      3.6.6
 // @description  Port of TamperOS 0.4.7 TVP harness with inline status bar above composer, no floating windows or fetch capture: UTF-8/SSE fix, localStorage answer source, Pyodide machine via OxMachine (IDBFS /home, ensure/packages, HTTP, reusable !def library, render bridge, DOM find/highlight/templates), fullReport, Continue stitching, DONE/Итог, session log, console commands, delivery check with report preservation on 429/limit.
 // @updateURL    https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos2/oxalpha-agent.user.js
 // @downloadURL  https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos2/oxalpha-agent.user.js
@@ -194,15 +194,24 @@
     'ФОРМАТ: весь документ одним блоком кода; !init: ключ=значение; !def имя() без двоеточия; !table: имя перед таблицей; ' +
     'слот в ячейке — `!выражение` или `!?проверка`; | внутри слота пиши как \\|; доступны js и await.\n' +
     'ПРАВИЛА: не выдумывай результаты; один документ на ответ; DONE и итог когда цель достигнута.\n\nЦЕЛЬ: ' + goal;
-  // Дополнение к TL_PROMPT: реальная среда OxMachine 1.2 (Pyodide, без шелла, новые хелперы).
+  // Дополнение к TL_PROMPT: реальная среда OxMachine 1.3 (Pyodide, без шелла, новые хелперы).
   const TOS2_PROMPT_ADDON =
-    '\n\nПОДКЛЮЧЕНИЕ К МАШИНЕ TOS2 (OxMachine 1.2):\n' +
+    '\n\nПОДКЛЮЧЕНИЕ К МАШИНЕ TOS2 (OxMachine 1.3):\n' +
     '- Среда: Pyodide (Python 3.12, wasm32) в браузере. Процессов и шелла нет: subprocess/os.system дают OSError 138; ' +
     'пример try_sh() с subprocess из базового промпта игнорируй. ' +
     'Работают чистый Python, модуль js, await, файлы в /home (cwd=/home, сохраняются в IndexedDB и переживают перезагрузку).\n' +
     '- В любом документе уже доступны: await ensure("numpy","pandas") / ensure("plot") / ensure("date"); ' +
     'await get(url) / await post(url, json); render(text, title), await render_plot(title); ' +
     'await dom_find(selector), await dom_fill(selector, value), await dom_templates({ключ: значение}), await dom_clear().\n' +
+    '- ensure(...) реально ставит пакеты (numpy/pandas/matplotlib/scipy — встроенные Pyodide, dateutil/pytz/regex — micropip), ' +
+    'возвращает {"installed":[{"name","ok","via"}]}, а при ошибке бросает RuntimeError — оборачивай в try/except и проверяй результат, не считай молчаливый вызов успехом.\n' +
+    '- get()/post() работают только для CORS-разрешённых URL: example.com без CORS-заголовков даёт Failed to fetch — это не поломка машины; ' +
+    'для проверки сети бери api.github.com, httpbin.org, pypi.org.\n' +
+    '- TIMEOUT жёсткий: при превышении воркер уничтожается и результаты всего прогона теряются. ' +
+    'Не используй time.sleep/asyncio.sleep дольше TIMEOUT; для установки пакетов и сети ставь TIMEOUT 60–120.\n' +
+    '- Синтаксис: async-деф — !def async имя(...) (не !async def); !init: только до первой таблицы/слота; !def — без двоеточия в конце. ' +
+    'У каждой таблицы свой namespace; между таблицами видны только journal и prep__<таблица>__<N>.\n' +
+    '- В воркере нет js.document/window: для страницы используй dom_find/dom_fill/dom_templates/dom_clear, для вывода — render/render_plot.\n' +
     '- Библиотека повторно используемых !def лежит в /home/tos_defs.py и подставляется автоматически; ' +
     'не переопределяй её без нужды. Не вызывай /api/chat из слотов: к модели обращаемся только сообщением чата.\n';
   let promptTpl = null;
@@ -1250,6 +1259,6 @@
   if (W.OxMachine && W.OxMachine.onStatus) W.OxMachine.onStatus(paintBar);
   if (W.OxMachine && W.OxMachine.onRender) W.OxMachine.onRender(drawRender);
   if (W.OxMachine && W.OxMachine.onDom) W.OxMachine.onDom(domOp);
-  log('installed v3.6.5 (OxMachine 1.3.2 wake/hibernate/wipe extra guard; auto-send=' + loop.send + ')');
+  log('installed v3.6.6 (ensure real install + prompt addon fixes; auto-send=' + loop.send + ')');
   tick();
 })();

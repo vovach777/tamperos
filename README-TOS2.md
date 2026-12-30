@@ -58,7 +58,7 @@ oxalpha.com /chat
 3. Установить **оба** скрипта с `tos2` (порядок не важен, канонический путь `/refs/heads/tos2/` без кэша ветки):
    - `https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos2/ox-machine-lib.user.js`
    - `https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos2/oxalpha-agent.user.js`
-   В шапке обоих прописаны `@updateURL` и `@downloadURL` на эти же raw-файлы, поэтому обновления приходят из git даже если скрипт когда-то был вставлен копипастой. Если версия в панели не меняется: Tampermonkey → «Управление скриптами» → «Проверить обновления» (или переустановить по raw-ссылке), затем обновить вкладку чата. Текущая версия видна в консоли: `[oxalpha-agent] installed v3.6.5` и `document.documentElement.dataset.oxagent === "3"`; либа — `v1.3.2` (`data-oxmachine="1"`, `OxMachine.status().version`). Ресурсы `worker.js` / `runner_tamperos.py` / `hxbrowser.zip` в шапке либы тоже берутся с `tos2` (`/refs/heads/tos2/...`), чтобы обновление приносило новый воркер.
+   В шапке обоих прописаны `@updateURL` и `@downloadURL` на эти же raw-файлы, поэтому обновления приходят из git даже если скрипт когда-то был вставлен копипастой. Если версия в панели не меняется: Tampermonkey → «Управление скриптами» → «Проверить обновления» (или переустановить по raw-ссылке), затем обновить вкладку чата. Текущая версия видна в консоли: `[oxalpha-agent] installed v3.6.6` и `document.documentElement.dataset.oxagent === "3"`; либа — `v1.3.3` (`data-oxmachine="1"`, `OxMachine.status().version`). Ресурсы `worker.js` / `runner_tamperos.py` / `hxbrowser.zip` в шапке либы тоже берутся с `tos2` (`/refs/heads/tos2/...`), чтобы обновление приносило новый воркер.
 4. Перезагрузить `https://oxalpha.com/chat`.
 5. Проверить консоль (F12):
    ```
@@ -181,7 +181,7 @@ __oxalphaAgent.session()                       // текущая сессия и
 
 **Автопреамбула перед первым запросом (v3.4):** не нужно вручную вызывать `start()` или помнить про кнопку `▶`. При первом Enter / клике «Отправить» в новом чате перехватчик до сайта подставляет перед текстом пользователя `TL_PROMPT` + дополнение `ПОДКЛЮЧЕНИЕ К МАШИНЕ TOS2` (~2.6 тыс. симв.) и отправляет **одним сообщением** (текст пользователя оказывается в конце в строке `ЦЕЛЬ: ...`, без дублирования). Флаг инициализации хранится в `localStorage` (`oxa_preamble_<chat>`) и дополнительно проверяется по наличию маркера `Ты подключена к реальной машине.` в сообщениях текущего чата — после F5 промпт не повторяется, а в новом чате подставляется заново. Если отчёт машины уже готов, автопреамбула не мешает: уходит `отчёт + вопрос` как обычно. Диагностика показывает `preambleSeen` и `lastPrompt`.
 
-Дополнение к промпту описывает реальную среду: Pyodide без Processes/шелла (`subprocess` из базового `TL_PROMPT` игнорировать), персистентный `/home`, `ensure()`, `get()/post()`, `render()/render_plot()`, `dom_find/fill/templates/clear`, `/home/tos_defs.py`, запрет дёргать `/api/chat` из слотов.
+Дополнение к промпту описывает реальную среду: Pyodide без процессов/шелла (`subprocess` из базового `TL_PROMPT` игнорировать), персистентный `/home`, `ensure()` (ставит пакеты и бросает `RuntimeError` при неудаче), `get()/post()` (только CORS-разрешённые URL), `render()/render_plot()`, `dom_find/fill/templates/clear`, `/home/tos_defs.py`, жёсткий `TIMEOUT` (воркер убивается, результаты теряются), синтаксис `!def async`, изоляцию namespace по таблицам и запрет дёргать `/api/chat` из слотов.
 
 **Автоотправка ответа машины выключена** (`loop.send = false`): раньше она провоцировала Turnstile, после чего документ гонялся поверх капчи. Отчёт всегда печатается в консоль (`[oxalpha-agent] ОТЧЁТ МАШИНЫ`) и кладётся в `__oxalphaAgent.lastReport`; перед прогоном проверяется `captchaVisible()`.
 
@@ -245,7 +245,7 @@ __oxalphaAgent.session()                       // текущая сессия и
 ### Персистентность, пакеты, дефы и рендер (lib 1.1.0–1.2.0)
 
 - **IDBFS `/home` уже встроен**: `worker.js` монтирует `FS.filesystems.IDBFS` в `/home`, подтягивает `syncfs(true)` перед каждой командой и сбрасывает `syncfs(false)` после записи. Файлы и `/home/tos_state.json` переживают перезагрузку страницы (IndexedDB origin `oxalpha.com`). После F5 `__oxalphaAgent.restorePersisted()` вернёт последний отчёт из `/home/tos_state.json`.
-- **Пакеты по требованию**: `await OxMachine.ensure("numpy", "pandas")`, алиасы `ensure("date")` (`python-dateutil`, `pytz`), `ensure("plot")` (`matplotlib`, `pandas`), `ensure("full")`. Внутри ТВП-документа — `await ensure("plot")` и затем `render_plot("график")`. Пакеты ставятся в MEMFS site-packages, поэтому после перезагрузки вызываются заново (из HTTP-кэша); `/home` при этом сохраняется. Тяжёлый `matplotlib` не грузится при старте.
+- **Пакеты по требованию**: `await OxMachine.ensure("numpy", "pandas")`, алиасы `ensure("date")` (`python-dateutil`, `pytz`), `ensure("plot")` (`matplotlib`, `pandas`), `ensure("full")`. Внутри ТВП-документа — `await ensure("plot")` и затем `render_plot("график")`. Реализация (lib 1.3.3): встроенные пакеты Pyodide ставятся через `py.loadPackage`, остальные — через `micropip.install` (`runPythonAsync`); результат `{"installed":[{"name","ok","via"}]}`, а прелюд `ensure()` бросает `RuntimeError`, если что-то не встало (раньше ошибка молча возвращалась и модель считала вызов успешным). Пакеты ставятся в MEMFS site-packages, поэтому после перезагрузки вызываются заново (из HTTP-кэша); `/home` при этом сохраняется. Тяжёлый `matplotlib` не грузится при старте.
 - **HTTP**: `await get(url)` / `await post(url, json)` в слотах, либо `OxMachine.http(...)` из консоли. Работает для внешних CORS-разрешённых URL; сайтовый `/api/chat` не трогается (нужны `X-CSRF-TOKEN`/Turnstile и гейт отправки).
 - **Библиотека `!def`**: хранится в `/home/tos_defs.py` как `!def`-блоки, автоматически подставляется перед каждым документом (после встроенного прелюда, до дефов модели), поэтому не раздувает запрос к модели. Консоль: `__oxalphaAgent.defs("list")`, `.defs("set", "!def f(x)\n    return x+1")`, `.defs("add", ...)`, `.defs("clear")`. Запрещены любые строки кроме `!def`-блоков.
 - **Мост в DOM**: в воркере **нет** `js.document`/`window`, поэтому все обращения к странице идут через главный поток:
@@ -348,8 +348,8 @@ OxMachine.stop()               // остановить воркер
 
 ## 8. Файлы ветки
 
-- `ox-machine-lib.user.js` (v1.3.2) — изолированная машина (`OxMachine`: TVP, IDBFS `/home`, ensure, HTTP, defs, render, DOM, hibernate/wake/wipe, state).
+- `ox-machine-lib.user.js` (v1.3.3) — изолированная машина (`OxMachine`: TVP, IDBFS `/home`, ensure, HTTP, defs, render, DOM, hibernate/wake/wipe, state).
 - `worker.js` — Pyodide-воркер: IDBFS `/home`, прелюда хелперов, команды `read/write/ensure/http/defs`, мосты `render` и `domreq`/`domres`.
-- `oxalpha-agent.user.js` (v3.6.5) — адаптер oxalpha: UTF-8 рефрейм, `localStorage`, автопреамбула + TOS2-дополнение к промпту, ТВП, инлайновая панель с тумблером ВМ, пульсирующей рамкой состояния и ⌫-очисткой, `#oxa-render`, `.ox-dom-hit`.
+- `oxalpha-agent.user.js` (v3.6.6) — адаптер oxalpha: UTF-8 рефрейм, `localStorage`, автопреамбула + TOS2-дополнение к промпту, ТВП, инлайновая панель с тумблером ВМ, пульсирующей рамкой состояния и ⌫-очисткой, `#oxa-render`, `.ox-dom-hit`.
 - `README-TOS2.md` — эта документация.
 - Прочие файлы (`runner_tamperos.py`, `hxbrowser/`, `test/`, `tools/`, `tamperos.user.js`) — не изменены относительно `main`.
