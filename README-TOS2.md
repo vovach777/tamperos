@@ -58,6 +58,7 @@ oxalpha.com /chat
 3. Установить **оба** скрипта с `tos2` (порядок не важен):
    - `https://raw.githubusercontent.com/vovach777/tamperos/tos2/ox-machine-lib.user.js`
    - `https://raw.githubusercontent.com/vovach777/tamperos/tos2/oxalpha-agent.user.js`
+   В шапке обоих прописаны `@updateURL` и `@downloadURL` на эти же raw-файлы `tos2`, поэтому обновления приходят из git даже если скрипт когда-то был вставлен копипастой. Если версия в панели не меняется: Tampermonkey → «Управление скриптами» → «Проверить обновления» (или переустановить по raw-ссылке), затем обновить вкладку чата. Текущая версия видна в консоли: `[oxalpha-agent] installed v2.8.2` и `document.documentElement.dataset.oxagent === "3"`.
 4. Перезагрузить `https://oxalpha.com/chat`.
 5. Проверить консоль (F12):
    ```

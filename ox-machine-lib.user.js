@@ -1,8 +1,10 @@
 // ==UserScript==
 // @name         OxMachine Core
 // @namespace    oxmachine
-// @version      1.0
+// @version      1.0.1
 // @description  Isolated Pyodide/TVP computation machine as a library. No site hooks, no fetch wrapping, no UI. Exposes unsafeWindow.OxMachine.
+// @updateURL    https://raw.githubusercontent.com/vovach777/tamperos/tos2/ox-machine-lib.user.js
+// @downloadURL  https://raw.githubusercontent.com/vovach777/tamperos/tos2/ox-machine-lib.user.js
 // @match        *://*/*
 // @noframes
 // @run-at       document-start
