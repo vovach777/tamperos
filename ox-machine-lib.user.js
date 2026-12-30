@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         OxMachine Core
 // @namespace    oxmachine
-// @version      1.3.0
+// @version      1.3.1
 // @description  Isolated Pyodide/TVP computation machine as a library. No site hooks, no fetch wrapping, no UI. Exposes unsafeWindow.OxMachine.
 // @updateURL    https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos2/ox-machine-lib.user.js
 // @downloadURL  https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos2/ox-machine-lib.user.js
@@ -23,7 +23,7 @@
   const listeners = new Set();
   const renderListeners = new Set();
   let domHandler = null;
-  const status = () => ({state: K.state, powered: !!K.powered, hibernated: !!K.hibernated, boots: K.boots, mode: kMode(), err: K.err, info: Object.assign({}, K.info)});
+  const status = () => ({version: '1.3.1', state: K.state, powered: !!K.powered, hibernated: !!K.hibernated, boots: K.boots, mode: kMode(), err: K.err, info: Object.assign({}, K.info)});
   const wantRender = () => { for (const f of listeners) try { f(status()); } catch (_) {} };
 
     const K = {w: null, state: 'не запущена', info: {}, seq: 0, waiting: new Map(), slot: null, slotTimer: null, ready: null, err: '', boots: 0, ib: null, powered: false, hibernated: false, woke: false};
@@ -71,7 +71,7 @@
           L(`машина: режим ${kMode()} (crossOriginIsolated=${isolated()})`);
           w.postMessage({k: 'init', runner, hxzip, ib: K.ib ? K.ib.buffer : undefined}, hxzip ? [hxzip] : []);
         });
-      })().catch((e) => { K.ready = null; K.err = e.message; if (K.w) { K.w.terminate(); K.w = null; } kSay('ошибка: ' + e.message); throw e; });
+      })().catch((e) => { K.ready = null; K.err = e.message; K.powered = false; K.woke = false; K.hibernated = false; if (K.w) { K.w.terminate(); K.w = null; } kSay('ошибка: ' + e.message); throw e; });
       return K.ready;
     }
     function onWorker(e) {
@@ -162,8 +162,12 @@
             if (kind === 'wipe') { K.hibernated = false; K.woke = false; }
             return {ok: true, result: r};
           }
-          if (r.k === 'killed') return {ok: false, error: 'машина остановлена по таймауту'};
-          return {ok: false, error: r.error || 'машина: ' + kind + ' не ответила'};
+          if (r.k === 'killed') { if (kind === 'wake') { K.powered = false; K.woke = false; } return {ok: false, error: 'машина остановлена по таймауту'}; }
+          if (kind === 'wake') { K.powered = false; K.woke = false; }
+          const err = String(r.error || ('машина: ' + kind + ' не ответила'));
+          if (/неизвестная команда (wake|hibernate|wipe)/.test(err))
+            return {ok: false, error: 'ресурс worker.js устарел (нет команды ' + kind + '): переустанови ox-machine-lib по raw-ссылке из README'};
+          return {ok: false, error: err};
         }
         throw new Error('неизвестный вид запроса ' + kind);
       } catch (e) { return {ok: false, error: e.message || String(e)}; }

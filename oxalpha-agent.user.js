@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         oxalpha.com — UTF-8 fix + TVP harness
 // @namespace    oxalpha
-// @version      3.6
+// @version      3.6.1
 // @description  Port of TamperOS 0.4.7 TVP harness with inline status bar above composer, no floating windows or fetch capture: UTF-8/SSE fix, localStorage answer source, Pyodide machine via OxMachine (IDBFS /home, ensure/packages, HTTP, reusable !def library, render bridge, DOM find/highlight/templates), fullReport, Continue stitching, DONE/Итог, session log, console commands, delivery check with report preservation on 429/limit.
 // @updateURL    https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos2/oxalpha-agent.user.js
 // @downloadURL  https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos2/oxalpha-agent.user.js
@@ -904,7 +904,7 @@
     'капча': 'На экране проверка: ответ не отправляется',
     'ждёт': 'Ожидание ответа модели или запуска'
   };
-  let noteTimer = 0;
+  let noteTimer = 0, noteUntil = 0;
   // Задача ушла / считается: блокируем действия харнесса, чтобы не перезаписать поле и не дублировать отправку.
   // В режиме хука поле свободно для набора; блокируется только момент самой отправки.
   function uiLocked() {
@@ -927,11 +927,9 @@
   function paintBar() {
     const b = document.getElementById('oxa-bar'); if (!b) return;
     const t = stateText(), el = b.querySelector('.st'), locked = uiLocked();
-    if (el) {
+    if (el && Date.now() >= noteUntil) {
       if (el.textContent !== 'состояние: ' + t) el.textContent = 'состояние: ' + t;
-      const hint = (loop.hook && t === 'готов к отправке')
-        ? 'Хук вставил отчёт (+ твой вопрос) в поле — нажми «Отправить»'
-        : STATE_HINT[t];
+      const hint = STATE_HINT[t];
       if (hint) el.title = hint + (locked ? ' · заблокировано, пока задача выполняется (⟳ / __oxalphaAgent.unlock() снимает)' : '');
     }
     const pwr = document.getElementById('oxa-power');
@@ -963,6 +961,7 @@
   function barNote(m) {
     const b = document.getElementById('oxa-bar'), el = b && b.querySelector('.st');
     if (el) el.textContent = 'состояние: ' + stateText() + ' · ' + m;
+    noteUntil = Date.now() + 3000;
     clearTimeout(noteTimer); noteTimer = setTimeout(paintBar, 3000);
   }
   // Инлайновый вывод от !def render() / render_plot() из воркера — без плавающих окон.
@@ -1074,7 +1073,9 @@
   // ВЫКЛ → снять гибернацию (journal/vars/пакеты + syncfs) и остановить воркер.
   async function togglePower() {
     const M = W.OxMachine, btn = document.getElementById('oxa-power');
-    if (!M || !M.wake || !M.hibernate) { barNote('нужна OxMachine >= 1.3.0'); return; }
+    if (!M || !M.wake || !M.hibernate) { barNote('нужна OxMachine >= 1.3.1'); return; }
+    const st0 = M.status && M.status();
+    if (st0 && st0.powered && /ошибка/i.test(st0.state || '')) M.stop();  // залипший ВКЛ после сбоя старта
     if (btn) btn.classList.add('busy');
     try {
       const on = !(M.status && M.status().powered);
@@ -1092,8 +1093,12 @@
         const res = r.result || {};
         barNote('ВМ в гибернации: /home/tos_hibernate.json, пакетов ' + ((res.packages || []).length));
       }
-    } catch (e) { barNote('ВМ: ' + (e.message || e)); }
-    finally { if (btn) btn.classList.remove('busy'); paintBar(); }
+    } catch (e) {
+      const msg = 'ВМ: ' + (e.message || e);
+      log(msg);
+      if (M.stop) M.stop();           // сбросить powered, чтобы следующий клик снова пробовал ВКЛ
+      barNote(msg);
+    } finally { if (btn) btn.classList.remove('busy'); paintBar(); }
   }
   // Очистка /home с двухшаговым подтверждением прямо в панели (без модального окна).
   let wipeArmed = 0, wipeTimer = 0;
@@ -1173,6 +1178,6 @@
   if (W.OxMachine && W.OxMachine.onStatus) W.OxMachine.onStatus(paintBar);
   if (W.OxMachine && W.OxMachine.onRender) W.OxMachine.onRender(drawRender);
   if (W.OxMachine && W.OxMachine.onDom) W.OxMachine.onDom(domOp);
-  log('installed v3.6 (send-button state frame, machine busy gate, ready-report arm; auto-send=' + loop.send + ')');
+  log('installed v3.6.1 (power toggle error recovery + visible errors, note persistence; auto-send=' + loop.send + ')');
   tick();
 })();
