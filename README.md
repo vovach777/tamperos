@@ -14,6 +14,9 @@ Tampermonkey-скрипт — харнесс на любом сайте чата
 2. Открыть https://raw.githubusercontent.com/vovach777/tamperos/main/tamperos.user.js — Tampermonkey покажет «Установить» или «Переустановить/Обновить».
 3. Дальше обновления сами: `@updateURL`/`@downloadURL` и ресурсы (`@resource worker`, `runner`, `hxzip`) — raw.githubusercontent.com. GitHub Pages не нужен.
 
+## Документация
+- [`docs/TVP.md`](docs/TVP.md): формат ТВП, главный инструмент веб-харнеса. Примеры на странице проверяет `python3 test/tvp_docs.py`.
+
 ## Файлы
 - `tamperos.user.js` — скрипт.
 - `worker.js` — воркер машины (Pyodide, /home в IDBFS, команды tvp/py/put/unzip/zip/ls/hx). Скрипт берёт его из `@resource`.
