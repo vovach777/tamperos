@@ -152,6 +152,13 @@ def parse_doc(text):
                 body.append(lines[i2])
                 i2 += 1
             items.append(("def", header, body))
+            # Пустая строка кончает тело. Если дальше снова код с отступом, это продолжение функции, которое раньше
+            # молча пропадало (решение Владимира 31.12.2026): громкая ошибка разбора, как у голого |.
+            j = i2
+            while j < len(lines) and not lines[j].strip():
+                j += 1
+            if j > i2 and j < len(lines) and lines[j].startswith((" ", "\t")) and not lines[j].strip().startswith(("|", "!def", "!init:", "!table:")):
+                items.append(("error", f"строка {i2 + 1} документа: пустая строка внутри !def {header} обрывает функцию, дальше осталось {lines[j].strip()[:60]!r} — убери пустые строки из тела"))
             i = i2
             continue
         if s.startswith("!init:"):
