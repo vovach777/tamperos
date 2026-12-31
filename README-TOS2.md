@@ -298,6 +298,7 @@ __oxalphaAgent.session()                       // текущая сессия и
 
 - Весь документ — одним блоком кода; `!init:` и `!def` — без двоеточия у `!def`.
 - `!table: имя` перед каждой таблицей; слот в ячейке — `` `!выражение` `` (результат → `prep__<таблица>__<N>`) или `` `!?проверка` `` (должно быть `True`).
+- `prep__…` виден только в своей таблице, между таблицами значения идут через `journal`; `print` в отчёт не попадает; пустая строка внутри `!def` — ошибка разбора. Подробно: [`docs/TVP.md`](docs/TVP.md).
 - `|` внутри слота экранируется как `\|`.
 - Доступны `js`, `await`, `!def async`, `journal`, `raises`, а из встроенного прелюда: `await ensure(...)`, `await get(url)`, `await post(url, json)`, `render(text, title)`, `render_plot(title)` (после `await ensure("plot")`), плюс все `!def` из `/home/tos_defs.py`.
 
@@ -348,8 +349,8 @@ OxMachine.stop()               // остановить воркер
 
 ## 8. Файлы ветки
 
-- `ox-machine-lib.user.js` (v1.3.3) — изолированная машина (`OxMachine`: TVP, IDBFS `/home`, ensure, HTTP, defs, render, DOM, hibernate/wake/wipe, state).
+- `ox-machine-lib.user.js` (v1.3.4) — изолированная машина (`OxMachine`: TVP, IDBFS `/home`, ensure, HTTP, defs, render, DOM, hibernate/wake/wipe, state).
 - `worker.js` — Pyodide-воркер: IDBFS `/home`, прелюда хелперов, команды `read/write/ensure/http/defs`, мосты `render` и `domreq`/`domres`.
-- `oxalpha-agent.user.js` (v3.6.6) — адаптер oxalpha: UTF-8 рефрейм, `localStorage`, автопреамбула + TOS2-дополнение к промпту, ТВП, инлайновая панель с тумблером ВМ, пульсирующей рамкой состояния и ⌫-очисткой, `#oxa-render`, `.ox-dom-hit`.
+- `oxalpha-agent.user.js` (v3.6.7) — адаптер oxalpha: UTF-8 рефрейм, `localStorage`, автопреамбула + TOS2-дополнение к промпту, ТВП, инлайновая панель с тумблером ВМ, пульсирующей рамкой состояния и ⌫-очисткой, `#oxa-render`, `.ox-dom-hit`.
 - `README-TOS2.md` — эта документация.
 - Прочие файлы (`runner_tamperos.py`, `hxbrowser/`, `test/`, `tools/`, `tamperos.user.js`) — не изменены относительно `main`.

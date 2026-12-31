@@ -46,7 +46,7 @@ def set_timer(start, stop):
     _TIMER = None if start is None else (start, stop)
 
 DEFAULT_TIMEOUT = 10
-SAN_RE = re.compile(r"[^a-zA-Z0-9_]")
+SAN_RE = re.compile(r"\W")          # буквы любые: таблица «данные» даёт prep__данные__1 (решение Владимира 31.12.2026)
 PREP_RE = re.compile(r"^prep(\d+$|__)")
 
 class SlotTimeout(Exception):

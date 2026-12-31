@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         oxalpha.com — UTF-8 fix + TVP harness
 // @namespace    oxalpha
-// @version      3.6.6
+// @version      3.6.7
 // @description  Port of TamperOS 0.4.7 TVP harness with inline status bar above composer, no floating windows or fetch capture: UTF-8/SSE fix, localStorage answer source, Pyodide machine via OxMachine (IDBFS /home, ensure/packages, HTTP, reusable !def library, render bridge, DOM find/highlight/templates), fullReport, Continue stitching, DONE/Итог, session log, console commands, delivery check with report preservation on 429/limit.
 // @updateURL    https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos2/oxalpha-agent.user.js
 // @downloadURL  https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos2/oxalpha-agent.user.js
@@ -210,7 +210,7 @@
     '- TIMEOUT жёсткий: при превышении воркер уничтожается и результаты всего прогона теряются. ' +
     'Не используй time.sleep/asyncio.sleep дольше TIMEOUT; для установки пакетов и сети ставь TIMEOUT 60–120.\n' +
     '- Синтаксис: async-деф — !def async имя(...) (не !async def); !init: только до первой таблицы/слота; !def — без двоеточия в конце. ' +
-    'У каждой таблицы свой namespace; между таблицами видны только journal и prep__<таблица>__<N>.\n' +
+    'У каждой таблицы свой namespace: prep__<таблица>__<N> в другой таблице не виден, между таблицами общий только journal.\n' +
     '- В воркере нет js.document/window: для страницы используй dom_find/dom_fill/dom_templates/dom_clear, для вывода — render/render_plot.\n' +
     '- Библиотека повторно используемых !def лежит в /home/tos_defs.py и подставляется автоматически; ' +
     'не переопределяй её без нужды. Не вызывай /api/chat из слотов: к модели обращаемся только сообщением чата.\n';
@@ -218,7 +218,7 @@
   async function buildPrompt(goal) {
     if (!promptTpl) {
       try {
-        const src = await (await fetch('https://raw.githubusercontent.com/vovach777/tamperos/main/tamperos.user.js')).text();
+        const src = await (await fetch('https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos2/tamperos.user.js')).text();
         const i = src.indexOf('const TL_PROMPT =');
         const a = src.indexOf('`', i), b = src.indexOf('`;', a + 1);
         if (i < 0 || a < 0 || b < 0) throw new Error('TL_PROMPT not found');
@@ -1259,6 +1259,6 @@
   if (W.OxMachine && W.OxMachine.onStatus) W.OxMachine.onStatus(paintBar);
   if (W.OxMachine && W.OxMachine.onRender) W.OxMachine.onRender(drawRender);
   if (W.OxMachine && W.OxMachine.onDom) W.OxMachine.onDom(domOp);
-  log('installed v3.6.6 (ensure real install + prompt addon fixes; auto-send=' + loop.send + ')');
+  log('installed v3.6.7 (TVP prompt from tos2, journal between tables; auto-send=' + loop.send + ')');
   tick();
 })();
