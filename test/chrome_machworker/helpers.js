@@ -2,7 +2,7 @@
 window.T = {};
 T.src = null;
 T.mk = async function (opts) {
-  const su = (opts && opts.src) || '/base/src/machworker.js'; T.srcs = T.srcs || {}; if (!T.srcs[su]) T.srcs[su] = await (await fetch(su)).text(); T.src = T.srcs[su];
+  const su = (opts && opts.src) || window.T_SRC || '/base/src/machworker.js'; T.srcs = T.srcs || {}; if (!T.srcs[su]) T.srcs[su] = await (await fetch(su)).text(); T.src = T.srcs[su];
   if (opts) delete opts.src;
   const runner = await (await fetch('/runner_tamperos.py')).text();
   const w = new Worker(URL.createObjectURL(new Blob([T.src], { type: 'text/javascript' })));

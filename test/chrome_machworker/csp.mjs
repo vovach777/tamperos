@@ -9,7 +9,7 @@ page.on('console', (m) => { if (/Content Security|unsafe-eval|Refused/.test(m.te
 let ok = true;
 for (const where of ['/index.html', '/csp.html']) {
   await page.goto(O + where); await page.addScriptTag({ url: '/helpers.js' });
-  for (const src of ['/base/src/machworker.js', '/base/machworker.bundle.js']) {
+  for (const src of ['/base/src/machworker.js', '/base/machworker.js']) {
     const r = await page.evaluate(async (src) => {
       const t0 = performance.now(); const M = await T.mk({ src }); const rd = await Promise.race([M.ready, new Promise((r) => setTimeout(() => r({ k: 'timeout' }), 30000))]);
       let c = null; if (rd.k === 'ready') { const a = await M.call({ k: 'cell', code: '6*7' }); c = a.value; }

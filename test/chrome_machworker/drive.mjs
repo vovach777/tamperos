@@ -1,5 +1,6 @@
 import puppeteer from 'puppeteer-core';
 import { spawn } from 'child_process';
+const PAGE = process.env.PAGE || '/index.html', SRC = process.env.SRC || '';
 const PORT = 8765, O = `http://127.0.0.1:${PORT}`;
 const srv = spawn('node', ['serve.cjs', String(PORT)], { stdio: 'inherit' });
 await new Promise((r) => setTimeout(r, 400));
@@ -33,7 +34,7 @@ _keep = w   # остаётся открытой: рядом лежит walmode.d
 console.log('Pyodide /home:', JSON.stringify(seed));
 const snap0 = await page.evaluate(() => T.idbSnap());
 t('база Pyodide /home в IndexedDB', snap0 && Object.keys(snap0.out).length > 3, Object.keys(snap0.out).join(' '));
-await page.goto(O + '/index.html'); await page.addScriptTag({ url: '/helpers.js' });
+await page.goto(O + PAGE); await page.addScriptTag({ url: '/helpers.js' }); if (SRC) await page.evaluate((s) => { window.T_SRC = s; }, SRC);
 // 2. воркер как в userscript: blob из текста, base — абсолютный адрес, пакеты .vwpk
 const A = await page.evaluate(async () => {
   const t0 = performance.now(); const M = await T.mk({ store: 'tos-try' }); window.M = M; const r = await M.ready;
@@ -78,6 +79,20 @@ const E = await page.evaluate(async () => {
 });
 t('срок слота: висящий цикл прерван', /timeout >0\.5s/.test(E.sum) && !E.killed, E.ms + ' мс; ' + E.sum.split('\n').slice(0, 2).join(' | '));
 t('sleep в слоте прерван, следующий слот прошёл, ядро живо', /timeout >0\.5s/.test(E.sum2) && /passed 2\/3/.test(E.sum2) && E.r3 === 'True', E.sum2.split('\n')[0]);
+
+// 5б. документы ТВП в Chrome против обычного CPython
+const DD = await page.evaluate(async () => {
+  const names = ['p10_pipe_escaped','p11_def_blank','p12_cyrillic_table','p1_init_prep','p2_float_timeout','p3_init_order','p4_pipe','p5_raises_any','p6_init_var','p7_timeout_float_fires','p8_init_prep_dunder','p9_init_override_journal','r8_mandatory'];
+  let good = 0; const bad = [];
+  for (const n of names) {
+    const doc = await (await fetch('/docs/' + n + '.md')).text();
+    const want = (await (await fetch('/expected/' + n + '.txt')).text()).replace(/\n$/, '');
+    const r = await M.call({ k: 'tvp', doc });
+    if (r.k === 'done' && r.summary === want) good++; else bad.push(n + ': ' + (r.summary || r.error || '').split('\n')[0]);
+  }
+  return { good, n: names.length, bad };
+});
+t('документы ТВП в Chrome как у обычного Python', DD.good === DD.n, DD.good + '/' + DD.n + (DD.bad.length ? ' ' + JSON.stringify(DD.bad) : ''));
 // 5. убитый воркер посреди while True
 const F = await page.evaluate(async () => {
   await M.call({ k: 'write', path: 'g.txt', data: 'перед while True' });
@@ -91,7 +106,7 @@ const F = await page.evaluate(async () => {
 });
 t('после убитого воркера посреди while True файлы на месте', F.rd.storeLoaded === true && /до F5/.test(F.out) && /перед while/.test(F.out) && /из ячейки/.test(F.out), JSON.stringify(F));
 // 6. перезагрузка страницы
-await page.reload(); await page.addScriptTag({ url: '/helpers.js' });
+await page.reload(); await page.addScriptTag({ url: '/helpers.js' }); if (SRC) await page.evaluate((s) => { window.T_SRC = s; }, SRC);
 const G = await page.evaluate(async () => {
   const M3 = await T.mk({ store: 'tos-try' }); const rd = await M3.ready;
   const l = await M3.call({ k: 'cmd', line: 'cat /home/f.txt /home/g.txt /home/old.txt' });
