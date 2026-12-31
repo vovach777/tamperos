@@ -409,7 +409,7 @@ async function vosMachine(ok) {
   const c5 = !p5.ok && p5.killed && /не прервалась/.test(p5.error) && p6.ok && p6.value === 'False';
   console.log((c5 ? 'OK   ' : 'FAIL ') + `ячейка висит внутри C: ${p5.error}; новая машина, переменных нет: ${p6.value}`);
   // документ ТВП в python3 машины vos.js: срок слота считает страница (события slot/slotend)
-  const d1 = await M.vos.runDoc('!init: TIMEOUT=0.5\n!table: a\n| 1 | `!?2 + 2 == 4` |\n!table: b\n| 1 | `!?(lambda: [0 for _ in iter(int, 1)])()` |\n');
+  const d1 = await M.vos.runDoc('!init: TIMEOUT=0.5\n!table: a\n| 1 | `!?2 + 2 == 4` |\n!table: b\n| 1 | `!?(lambda: all(1 for _ in iter(int, 1)))()` |\n');
   const d2 = await M.vos.runDoc('!table: c\n| 1 | `!?3 * 3 == 9` |\n');
   const c6 = d1.ok && /\[a\] passed 1\/1/.test(d1.result.summary) && /timeout >0\.5s/.test(d1.result.summary) && d2.ok && /total: 1\/1/.test(d2.result.summary);
   console.log((c6 ? 'OK   ' : 'FAIL ') + `ТВП в vos.js: ${d1.ok ? d1.result.summary.split('\n').slice(0, 2).join(' | ') : d1.error}; после таймаута: ${d2.ok ? d2.result.summary.split('\n')[0] : d2.error}`);

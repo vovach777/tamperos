@@ -70,7 +70,7 @@ const D = await page.evaluate(async () => {
 t('вывод ячейки приходит по ходу (out до done)', D.outs.length >= 3 && D.outs[0][0] < D.doneAt - 600 && !D.outs[0][3], JSON.stringify(D));
 const E = await page.evaluate(async () => {
   const t0 = performance.now();
-  const r = await M.call({ k: 'tvp', doc: '!init: TIMEOUT=0.5\n!table: hang\n| 1 | `!?(lambda: [0 for _ in iter(int, 1)])()` |\n| 2 | `!?1 + 1 == 2` |\n' });
+  const r = await M.call({ k: 'tvp', doc: '!init: TIMEOUT=0.5\n!table: hang\n| 1 | `!?(lambda: all(1 for _ in iter(int, 1)))()` |\n| 2 | `!?1 + 1 == 2` |\n' });
   const ms = Math.round(performance.now() - t0);
   const r2 = await M.call({ k: 'tvp', doc: '!init: TIMEOUT=0.5, strict=False\n!table: s\n| 1 | `!?print("шаг") or True` |\n| 2 | `!?__import__("time").sleep(2) or True` |\n| 3 | `!?2 * 2 == 4` |\n' });
   const r3 = await M.call({ k: 'cell', code: '_tvp_persist is not None' });
