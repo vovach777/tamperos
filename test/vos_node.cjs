@@ -88,7 +88,7 @@ if (!isMainThread) {
       }
       t(`ТВП в vos.js: ${good}/${names.length} документов как у обычного Python (таймер слота — события slot/slotend)`, good === names.length);
     }
-    const s1 = await call({ k: 'tvp', doc: '!init: TIMEOUT=0.5\n!table: hang\n| 1 | `!?(lambda: [0 for _ in iter(int, 1)])()` |\n| 2 | `!?1 + 1 == 2` |\n' });
+    const s1 = await call({ k: 'tvp', doc: '!init: TIMEOUT=0.5\n!table: hang\n| 1 | `!?(lambda: all(1 for _ in iter(int, 1)))()` |\n| 2 | `!?1 + 1 == 2` |\n' });
     t('зависший слот (бесконечный цикл): ' + (s1.summary || s1.error).split('\n').slice(0, 3).join(' | '), s1.k === 'done' && /timeout >0\.5s/.test(s1.summary) && /total: 0\/1/.test(s1.summary));
     const s2 = await call({ k: 'tvp', doc: '!def async seven()\n    return 7\n!def async nap()\n    return await seven()\n!def async yes()\n    return await nap() == 7\n!table: a\n| 1 | `!?await nap() == 7` |\n| 2 | `!?yes()` |\n' });
     t('async !def и await: ' + (s2.summary || s2.error).split('\n')[0], s2.k === 'done' && /2\/2/.test(s2.summary));
