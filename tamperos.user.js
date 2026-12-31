@@ -408,6 +408,8 @@
           if (m.k === 'bootfail') { clearTimeout(t); reject(new Error('vos.js не поднялась: ' + m.error)); return; }
           if (m.k === 'slot') { vSlot(m); return; }
           if (m.k === 'slotend') { vSlotEnd(m); return; }
+          // воркер SubQ (machworker.js) шлёт вывод по ходу {k:'out', id, fd, text} с тем же id, что у запроса: это не ответ
+          if (m.k === 'out') return;
           const cb = V.waiting.get(m.id); if (cb) { V.waiting.delete(m.id); cb(m); }
         };
         w.postMessage({k: 'init', base: VOS_BASE, runner: res('runner') || ''});

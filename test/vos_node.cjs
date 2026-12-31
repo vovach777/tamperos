@@ -1,5 +1,6 @@
 // Машина vos.js (vosworker.js) в node: настоящий воркер в worker_threads, файлы vos.js с диска вместо jsDelivr.
 //   VOS_DIR=<клон vovach777/vos.js на c83b14c> node test/vos_node.cjs
+//   VOS_WORKER=<другой воркер, например machworker.js> VOS_DIR=<его папка base> — примерка чужого воркера
 'use strict';
 const path = require('path'), fs = require('fs');
 const { Worker, isMainThread, parentPort, workerData } = require('worker_threads');
@@ -11,11 +12,12 @@ if (!isMainThread) {
   globalThis.postMessage = (m) => parentPort.postMessage(m);
   globalThis.importScripts = (...urls) => { for (const u of urls) vm.runInThisContext(fs.readFileSync(local(u), 'utf8'), { filename: local(u) }); };
   globalThis.fetch = async (u) => new Response(fs.readFileSync(local(u)));
-  vm.runInThisContext(fs.readFileSync(path.join(__dirname, '..', 'vosworker.js'), 'utf8'), { filename: 'vosworker.js' });
+  const wf = workerData.worker || path.join(__dirname, '..', 'vosworker.js');
+  vm.runInThisContext(fs.readFileSync(wf, 'utf8'), { filename: path.basename(wf) });
   parentPort.on('message', (data) => globalThis.onmessage({ data }));
 } else {
   const dir = process.env.VOS_DIR || '/home/claude/vos.js';
-  const w = new Worker(__filename, { workerData: { dir } });
+  const w = new Worker(__filename, { workerData: { dir, worker: process.env.VOS_WORKER || '' } });
   let seq = 0; const wait = new Map(); let ready;
   const readyP = new Promise((r) => { ready = r; });
   // срок слота считает «страница», как в tamperos.user.js: slot → через t с intr{slot}; slotend — отбой
@@ -24,6 +26,7 @@ if (!isMainThread) {
     if (m.k === 'ready' || m.k === 'bootfail') return ready(m);
     if (m.k === 'slot') { slotTimers.set(m.seq, setTimeout(() => w.postMessage({ k: 'intr', slot: m.seq }), m.t * 1000)); return; }
     if (m.k === 'slotend') { clearTimeout(slotTimers.get(m.seq)); slotTimers.delete(m.seq); return; }
+    if (m.k === 'out') return; // вывод по ходу у machworker.js, не ответ
     const f = wait.get(m.id); if (f) { wait.delete(m.id); f(m); }
   });
   const call = (m) => new Promise((r) => { const id = ++seq; wait.set(id, r); w.postMessage(Object.assign({ id }, m)); });
