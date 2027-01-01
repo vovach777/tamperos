@@ -5,7 +5,7 @@ import { spawn } from 'child_process';
 const PORT = 8790, O = `http://127.0.0.1:${PORT}`;
 const srv = spawn('node', ['serve.cjs', String(PORT), process.argv[2]], { stdio: 'inherit' });
 await new Promise((r) => setTimeout(r, 400));
-const br = await puppeteer.launch({ executablePath: '/tmp/chromium', userDataDir: '/home/claude/try046/profile', args: ['--no-sandbox', '--headless=new', '--disable-gpu'] });
+const br = await puppeteer.launch({ executablePath: '/tmp/chromium', userDataDir: '/home/claude/try049/profile', args: ['--no-sandbox', '--headless=new', '--disable-gpu'] });
 let ok = true; const t = (name, c, extra) => { console.log((c ? 'OK   ' : 'FAIL ') + name + (extra ? ': ' + extra : '')); ok = ok && c; };
 const open = async (url) => {
   const p = await br.newPage();
@@ -59,6 +59,10 @@ const wB = await win(B);
 t('окно вкладки B говорит о конфликте', /⚠/.test(wB.title) && wB.tab === 'машина ⚠' && /c\.txt\.conflict/.test(wB.warn), JSON.stringify(wB));
 const aC = await A.evaluate(() => window.__tamperos_k.MACH.cmd('cat /home/c.txt; ls /home'));
 console.log('     вкладка A после этого: ' + JSON.stringify(aC.out) + ' conflicts ' + JSON.stringify(aC.conflictFiles || []) + ' merged ' + aC.merged);
+// mach 0.4.9: A, whose c.txt was replaced by B's version, is told too (name only in conflictFiles); the window must not say A kept its own
+const wA0 = await win(A);
+t('вкладка A узнала о конфликте: в c.txt версия B, своя в c.txt.conflict', /^из вкладки B\n/.test(aC.out) && (aC.conflictFiles || []).includes('c.txt.conflict') &&
+  /⚠/.test(wA0.title) && /«c\.txt» теперь версия другой вкладки, версия этой вкладки — «c\.txt\.conflict»/.test(wA0.warn) && !/Здесь осталась версия этой вкладки/.test(wA0.warn), JSON.stringify(wA0));
 // two tabs: a merge without a conflict
 const bRun2 = B.evaluate(() => window.__tamperos_k.MACH.vos.cell("open('/home/d.txt','w').write('d из B\\n')\nimport time\ntime.sleep(3)"));
 await new Promise((r) => setTimeout(r, 1200));

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ТамперОС
 // @namespace    tamperos
-// @version      0.5.6
+// @version      0.5.7
 // @description  Харнесс в браузере: своя машина (Pyodide) прямо на странице чата; находит ТВП в ответах, гоняет и петлёй отдаёт результат модели.
 // @match        *://*/*
 // @noframes
@@ -11,7 +11,7 @@
 // @resource     worker  https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos3/worker.js
 // @resource     runner  https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos3/runner_tamperos.py
 // @resource     hxzip   https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos3/hxbrowser.zip
-// @resource     vosworker https://cdn.jsdelivr.net/gh/vovach777/vos.js@3df8a26/mach/machworker.js
+// @resource     vosworker https://cdn.jsdelivr.net/gh/vovach777/vos.js@cd76450/mach/machworker.js
 // @grant        GM_setValue
 // @grant        GM_getValue
 // @grant        GM_deleteValue
@@ -376,7 +376,7 @@
     // Две вкладки одного сайта сливают изменения; правка одного файла в обеих — конфликт: здесь остаётся своя
     // версия, чужая ложится рядом как «имя.conflict», и окно об этом говорит (V.files). Файлы vos.js —
     // с jsDelivr по закреплённому коммиту (тот же хост, что у Pyodide). Её файлы живут в памяти воркера: F5 их стирает.
-    const VOS_BASE = 'https://cdn.jsdelivr.net/gh/vovach777/vos.js@3df8a26/mach/';
+    const VOS_BASE = 'https://cdn.jsdelivr.net/gh/vovach777/vos.js@cd76450/mach/';
     const VOS_PY = 'https://cdn.jsdelivr.net/gh/vovach777/vos-packages@a76e85c/python3/3.12.8-3/python3.vwpk';
     // IndexedDB и так своя у каждого сайта (воркер живёт на странице сайта); имя с хостом — чтобы было видно, чьё это.
     const VOS_STORE = 'tamperos:' + location.host;
@@ -466,13 +466,24 @@
         F.conflicts.push({file: vShort(p), copy: '', at: Date.now()});
         L(`vos.js: ⚠ конфликт: «${vShort(p)}» изменён здесь, а в другой вкладке этого сайта удалён или заменён папкой; здесь оставлен свой`);
       }
-      if (m.merged && !copies.length && !(m.conflicts || []).length) { F.merged++; L('vos.js: подтянуты изменения файлов из другой вкладки этого сайта'); }
+      // mach 0.4.9: конфликт, решённый в другой вкладке. Там оставили свою версию, а версию этой вкладки
+      // положили рядом в X.conflict(-N); сюда это пришло слиянием: имя есть только в conflictFiles.
+      const known = new Set([...copies.map((c) => vShort(c.copy)), ...copies.map((c) => vShort(c.path)), ...(m.conflicts || []).map(vShort)]);
+      const pulled = (m.conflictFiles || []).map(vShort).filter((f) => !known.has(f) && /\.conflict(-\d+)?$/.test(f));
+      for (const cp of pulled) {
+        const file = cp.replace(/\.conflict(-\d+)?$/, '');
+        F.conflicts.push({file, copy: cp, theirs: true, at: Date.now()});
+        L(`vos.js: ⚠ конфликт: «${file}» изменён и здесь, и в другой вкладке этого сайта; в «${file}» теперь версия другой вкладки, версия этой вкладки — рядом в «${cp}»`);
+      }
+      if (m.merged && !copies.length && !(m.conflicts || []).length && !pulled.length) { F.merged++; L('vos.js: подтянуты изменения файлов из другой вкладки этого сайта'); }
       wantRender();
     }
     function vFilesText() {
       const F = V.files, out = [];
       if (F.err) out.push(`⚠ файлы vos.js не сохранены в хранилище сайта: ${F.err}. Последнее изменение пропадёт после F5 или закрытия вкладки.`);
-      for (const c of F.conflicts.slice(-5)) out.push(c.copy
+      for (const c of F.conflicts.slice(-5)) out.push(c.theirs
+        ? `⚠ конфликт с другой вкладкой: «${c.file}» изменён в обеих. В «${c.file}» теперь версия другой вкладки, версия этой вкладки — «${c.copy}».`
+        : c.copy
         ? `⚠ конфликт с другой вкладкой: «${c.file}» изменён в обеих. Здесь осталась версия этой вкладки, версия другой — «${c.copy}».`
         : `⚠ конфликт с другой вкладкой: «${c.file}» изменён здесь, а там удалён. Здесь оставлен свой.`);
       return out.join('\n');

@@ -1,6 +1,6 @@
 // Tampermonkey stand-in for the test page: GM storage in localStorage, resources by synchronous XHR
 window.__TAMPEROS_TEST__ = true;
-const RES = { runner: '/runner_tamperos.py', vosworker: '/cdn/vos.js@3df8a26/mach/machworker.js', worker: '/worker.js', hxzip: '/none' };
+const RES = { runner: '/runner_tamperos.py', vosworker: '/cdn/vos.js@cd76450/mach/machworker.js', worker: '/worker.js', hxzip: '/none' };
 window.GM_getValue = (k, d) => { const v = localStorage.getItem('gm:' + k); return v === null ? d : JSON.parse(v); };
 window.GM_setValue = (k, v) => localStorage.setItem('gm:' + k, JSON.stringify(v));
 window.GM_deleteValue = (k) => localStorage.removeItem('gm:' + k);
