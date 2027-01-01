@@ -1,6 +1,7 @@
 // Машина vos.js (vosworker.js) в node: настоящий воркер в worker_threads, файлы vos.js с диска вместо jsDelivr.
 //   VOS_DIR=<клон vovach777/vos.js на c83b14c> node test/vos_node.cjs
 //   VOS_WORKER=<другой воркер, например machworker.js> VOS_DIR=<его папка base> — примерка чужого воркера
+//   mach 0.4.6: VOS_DIR=<папка с mach/ и python3/> VOS_WORKER=$VOS_DIR/mach/machworker.js VOS_SUB=mach/ VOS_PY=python3/3.12.8-3/python3.vwpk [VOS_STORE=имя]
 'use strict';
 const path = require('path'), fs = require('fs');
 const { Worker, isMainThread, parentPort, workerData } = require('worker_threads');
@@ -9,6 +10,15 @@ if (!isMainThread) {
   const vm = require('vm'), dir = workerData.dir;
   const local = (u) => path.join(dir, String(u).replace(BASE, '').replace(/^https?:\/\/[^@]*@[0-9a-f]+\//, ''));
   globalThis.self = globalThis;
+  try { require('fake-indexeddb/auto'); } catch (e) { /* без хранилища: init{store} тогда не передавать */ }
+  // пока есть файл VOS_STORE_FAIL, запись в хранилище падает, как при переполненной квоте сайта
+  if (process.env.VOS_STORE_FAIL && globalThis.IDBObjectStore) {
+    const put = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function () {
+      if (fs.existsSync(process.env.VOS_STORE_FAIL)) throw new DOMException('квота сайта исчерпана (тест)', 'QuotaExceededError');
+      return put.apply(this, arguments);
+    };
+  }
   globalThis.postMessage = (m) => parentPort.postMessage(m);
   globalThis.importScripts = (...urls) => { for (const u of urls) vm.runInThisContext(fs.readFileSync(local(u), 'utf8'), { filename: local(u) }); };
   globalThis.fetch = async (u) => new Response(fs.readFileSync(local(u)));
@@ -31,7 +41,8 @@ if (!isMainThread) {
   });
   const call = (m) => new Promise((r) => { const id = ++seq; wait.set(id, r); w.postMessage(Object.assign({ id }, m)); });
   (async () => {
-    w.postMessage({ k: 'init', base: BASE, runner: fs.readFileSync(path.join(__dirname, '..', 'runner_tamperos.py'), 'utf8') });
+    w.postMessage({ k: 'init', base: BASE + (process.env.VOS_SUB || ''), runner: fs.readFileSync(path.join(__dirname, '..', 'runner_tamperos.py'), 'utf8'),
+      ...(process.env.VOS_PY ? { python3: BASE + process.env.VOS_PY } : {}), ...(process.env.VOS_STORE ? { store: process.env.VOS_STORE } : {}) });
     const r0 = await readyP; let ok = r0.k === 'ready';
     console.log((ok ? 'OK   ' : 'FAIL ') + 'машина vos.js поднялась: ' + JSON.stringify(r0));
     const t = (name, cond) => { console.log((cond ? 'OK   ' : 'FAIL ') + name); ok = ok && cond; };

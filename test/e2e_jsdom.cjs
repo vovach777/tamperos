@@ -21,7 +21,7 @@ function gmFor(tabName, win) {
     GM_deleteValue: (k) => { const o = store.get(k); store.delete(k); fire(k, o, undefined); },
     GM_addValueChangeListener: (k, cb) => { const id = ++lid; listeners.set(id, { key: k, cb, tab: tabName }); return id; },
     GM_removeValueChangeListener: (id) => listeners.delete(id),
-    GM_getResourceText: (n) => fs.readFileSync(path.join(machineDir, { worker: 'worker.js', runner: 'runner_tamperos.py', vosworker: 'vosworker.js' }[n]), 'utf8'),
+    GM_getResourceText: (n) => fs.readFileSync(path.resolve(machineDir, { worker: 'worker.js', runner: 'runner_tamperos.py', vosworker: process.env.VOS_WORKER_FILE || '/home/claude/try046/root/mach/machworker.js' }[n]), 'utf8'),
     GM_getResourceURL: () => null,                   // hxbrowser.zip воркер возьмёт сам (fetch в node_worker_shim)
     GM_registerMenuCommand: () => {},
     GM_setClipboard: (t) => { if (win && win.__clipSink) win.__clipSink(t); },
@@ -60,8 +60,8 @@ function tab(name, url, html) {
       const b = blobs.get(url);
       (b && b.text ? b.text() : Promise.resolve('')).then((src) => {
         if (this.dead) return;
-        const vos = /Машина vos\.js для ТамперОС/.test(src);
-        this.w = vos ? new NodeWorker(path.join(here, 'vos_node.cjs'), { workerData: { dir: process.env.VOS_DIR || '/home/claude/vos.js' } })
+        const vos = /Машина vos\.js для ТамперОС|machworker\.js — машина vos\.js/.test(src);
+        this.w = vos ? new NodeWorker(path.join(here, 'vos_node.cjs'), { workerData: { dir: process.env.VOS_DIR || '/home/claude/try046/root', worker: process.env.VOS_WORKER_FILE || (/machworker\.js — машина/.test(src) ? '/home/claude/try046/root/mach/machworker.js' : '') } })
           : new NodeWorker(path.join(here, 'node_worker_shim.cjs'), { workerData: { machineDir } });
         this.w.on('message', (d) => this.onmessage && this.onmessage({ data: d }));
         this.w.on('error', (e) => this.onerror && this.onerror(e));
@@ -418,6 +418,30 @@ async function vosMachine(ok) {
   const c7 = d3.ok && d3.result.killed && /не прервался/.test(d3.result.summary) && d4.ok && /total: 1\/1/.test(d4.result.summary);
   console.log((c7 ? 'OK   ' : 'FAIL ') + `слот висит внутри C: ${d3.ok ? d3.result.summary.split('\n')[0] : d3.error}; новая машина: ${d4.ok ? d4.result.summary.split('\n')[0] : d4.error}`);
   return ok && c1 && c2 && c3 && c4 && c5 && c6 && c7;
+}
+
+// tos3 на воркере mach 0.4.6: хранилище сайта не принимает запись — окно говорит, что файлы не сохранены, и снимает
+// предупреждение, когда запись снова проходит (сама поломка хранилища — подставная, VOS_STORE_FAIL в vos_node.cjs)
+async function vosUnsaved(ok) {
+  const flag = path.join(require('os').tmpdir(), 'tos-store-fail-' + process.pid);
+  process.env.VOS_STORE_FAIL = flag;
+  const Z = tab('vosu', 'https://vosu.example/chat', '<!doctype html><body><form><textarea></textarea></form></body>');
+  Z.__TAMPEROS_TEST__ = true; Z.GM_setValue('tos.vos', true);
+  runUserscript(Z, USER);
+  const M = Z.__tamperos_k.MACH, T = Z.__tamperos;
+  const a = await M.cmd('echo один > u.txt');
+  fs.writeFileSync(flag, '1');
+  const b = await M.cmd('echo два > u.txt');
+  T.toggleWin(); T.wstate().tab = 'machine'; T.renderWin();
+  const sh = T.getWin().shadowRoot, seen = { title: sh.querySelector('.t').textContent, tab: sh.querySelector('.tabs button[data-t="machine"]').textContent, warn: sh.querySelector('.vfs').textContent };
+  fs.unlinkSync(flag);
+  const c = await M.cmd('echo три > u.txt'); T.renderWin();
+  const after = { title: sh.querySelector('.t').textContent, warn: sh.querySelector('.vfs').textContent };
+  const c1 = a.saved === true && b.ok && b.saved === false && /квота/.test(b.storeError || '') && /не сохранены/.test(seen.title) && seen.tab === 'машина ⚠' &&
+    /не сохранены в хранилище сайта/.test(seen.warn) && /после F5/.test(seen.warn) && c.saved === true && !/⚠/.test(after.title) && !after.warn;
+  console.log((c1 ? 'OK   ' : 'FAIL ') + `несохранённая запись видна в окне: «${seen.warn}»; после починки: ${JSON.stringify(after)}`);
+  delete process.env.VOS_STORE_FAIL;
+  return ok && c1;
 }
 
 // tos3, режим «подставка» (по образцу tos2): петля сама ничего не отправляет. «Начать» — стартовый промпт ждёт твоего
@@ -812,6 +836,7 @@ async function lossySite(ok) {
       ok = (await tvpManual(ok));
       ok = (await tvpHxLogic(ok));
       ok = (await vosMachine(ok));
+      ok = (await vosUnsaved(ok));
       ok = (await tvpAttach(ok));
       ok = (await tvpCont(ok));
       ok = (await lazyKernel(ok));

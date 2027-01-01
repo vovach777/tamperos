@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ТамперОС
 // @namespace    tamperos
-// @version      0.5.4
+// @version      0.5.5
 // @description  Харнесс в браузере: своя машина (Pyodide) прямо на странице чата; находит ТВП в ответах, гоняет и петлёй отдаёт результат модели.
 // @match        *://*/*
 // @noframes
@@ -11,7 +11,7 @@
 // @resource     worker  https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos3/worker.js
 // @resource     runner  https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos3/runner_tamperos.py
 // @resource     hxzip   https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos3/hxbrowser.zip
-// @resource     vosworker https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos3/vosworker.js
+// @resource     vosworker https://cdn.jsdelivr.net/gh/vovach777/vos.js@3df8a26/mach/machworker.js
 // @grant        GM_setValue
 // @grant        GM_getValue
 // @grant        GM_deleteValue
@@ -370,11 +370,19 @@
       } catch (e) { return {ok: false, error: e.message || String(e)}; }
     }
     // ---------- машина vos.js (tos3): sh из BusyBox и tcc в WebAssembly, свой воркер на странице ----------
-    // Выключена по умолчанию (меню «ТамперОС: машина vos.js…»), пока её не проверили на живых сайтах. Файлы vos.js —
+    // Выключена по умолчанию (меню «ТамперОС: машина vos.js…»), пока её не проверили на живых сайтах. Воркер — mach 0.4.6
+    // из vos.js (один файл, без eval), пакеты — с jsDelivr по закреплённым коммитам vos.js и vos-packages (Python отдельно).
+    // Файлы машины (/home) живут в хранилище сайта (IndexedDB страницы, init{store}): переживают F5 и убитый воркер.
+    // Две вкладки одного сайта сливают изменения; правка одного файла в обеих — конфликт: здесь остаётся своя
+    // версия, чужая ложится рядом как «имя.conflict», и окно об этом говорит (V.files). Файлы vos.js —
     // с jsDelivr по закреплённому коммиту (тот же хост, что у Pyodide). Её файлы живут в памяти воркера: F5 их стирает.
-    const VOS_BASE = 'https://cdn.jsdelivr.net/gh/vovach777/vos.js@c83b14c/';
+    const VOS_BASE = 'https://cdn.jsdelivr.net/gh/vovach777/vos.js@3df8a26/mach/';
+    const VOS_PY = 'https://cdn.jsdelivr.net/gh/vovach777/vos-packages@a76e85c/python3/3.12.8-3/python3.vwpk';
+    // IndexedDB и так своя у каждого сайта (воркер живёт на странице сайта); имя с хостом — чтобы было видно, чьё это.
+    const VOS_STORE = 'tamperos:' + location.host;
     const VOS_TIMEOUT = 60;
-    const V = {w: null, ready: null, seq: 0, waiting: new Map(), state: 'не запущена', err: '', boots: 0, on: !!GM_getValue('tos.vos', false)};
+    const V = {w: null, ready: null, seq: 0, waiting: new Map(), state: 'не запущена', err: '', boots: 0, on: !!GM_getValue('tos.vos', false),
+      files: {err: '', conflicts: [], merged: 0, loaded: null}};
     GM_registerMenuCommand(`ТамперОС: машина vos.js (sh, tcc) — ${V.on ? 'вкл → выкл' : 'выкл → вкл'}`, () => {
       V.on = !V.on; GM_setValue('tos.vos', V.on);
       if (!V.on) vStop('выключена');
@@ -404,7 +412,11 @@
         w.onerror = (e) => { clearTimeout(t); reject(new Error('воркер vos.js упал: ' + (e.message || 'ошибка загрузки'))); };
         w.onmessage = (e) => {
           const m = e.data;
-          if (m.k === 'ready') { clearTimeout(t); V.state = 'готова'; L(`vos.js: готова, команд BusyBox ${m.applets}`); wantRender(); resolve(true); return; }
+          if (m.k === 'ready') {
+            clearTimeout(t); V.state = 'готова'; V.files.loaded = !!m.storeLoaded;
+            L(`vos.js: готова, команд BusyBox ${m.applets}; файлы ${m.storeLoaded ? 'подняты из хранилища сайта' : 'пока пустые (хранилище сайта ещё не заведено)'}`);
+            wantRender(); resolve(true); return;
+          }
           if (m.k === 'bootfail') { clearTimeout(t); reject(new Error('vos.js не поднялась: ' + m.error)); return; }
           if (m.k === 'slot') { vSlot(m); return; }
           if (m.k === 'slotend') { vSlotEnd(m); return; }
@@ -412,7 +424,7 @@
           if (m.k === 'out') return;
           const cb = V.waiting.get(m.id); if (cb) { V.waiting.delete(m.id); cb(m); }
         };
-        w.postMessage({k: 'init', base: VOS_BASE, runner: res('runner') || ''});
+        w.postMessage({k: 'init', base: VOS_BASE, python3: VOS_PY, store: VOS_STORE, runner: res('runner') || ''});
       }).catch((e) => { V.err = e.message; vStop('ошибка: ' + e.message); throw e; });
       return V.ready;
     }
@@ -435,19 +447,52 @@
       VS.timers.set(m.seq, t1);
     }
     function vSlotEnd(m) { clearTimeout(VS.timers.get(m.seq)); VS.timers.delete(m.seq); V.slot = null; }
+    // Что с файлами vos.js после каждого ответа воркера: не сохранилось (storeError) — файл пропадёт после F5;
+    // conflicts/conflictCopies — тот же файл правила и другая вкладка этого сайта; merged — подтянуты её изменения.
+    const vShort = (p) => String(p).replace(/^\/home\//, '');
+    function vFiles(m) {
+      if (!m || m.k !== 'done') return;
+      const F = V.files;
+      if (m.storeError) {
+        if (F.err !== m.storeError) L(`vos.js: ⚠ файлы не сохранены в хранилище сайта (${m.storeError}): последнее изменение пропадёт после F5`);
+        F.err = m.storeError;
+      } else if (m.saved && F.err) { L('vos.js: файлы снова сохраняются в хранилище сайта'); F.err = ''; }
+      const copies = m.conflictCopies || [], paths = new Set(copies.map((c) => c.path));
+      for (const c of copies) {
+        F.conflicts.push({file: vShort(c.path), copy: vShort(c.copy), at: Date.now()});
+        L(`vos.js: ⚠ конфликт: «${vShort(c.path)}» изменён и здесь, и в другой вкладке этого сайта; здесь осталась версия этой вкладки, версия другой — рядом в «${vShort(c.copy)}»`);
+      }
+      for (const p of m.conflicts || []) if (!paths.has(p)) {
+        F.conflicts.push({file: vShort(p), copy: '', at: Date.now()});
+        L(`vos.js: ⚠ конфликт: «${vShort(p)}» изменён здесь, а в другой вкладке этого сайта удалён или заменён папкой; здесь оставлен свой`);
+      }
+      if (m.merged && !copies.length && !(m.conflicts || []).length) { F.merged++; L('vos.js: подтянуты изменения файлов из другой вкладки этого сайта'); }
+      wantRender();
+    }
+    function vFilesText() {
+      const F = V.files, out = [];
+      if (F.err) out.push(`⚠ файлы vos.js не сохранены в хранилище сайта: ${F.err}. Последнее изменение пропадёт после F5 или закрытия вкладки.`);
+      for (const c of F.conflicts.slice(-5)) out.push(c.copy
+        ? `⚠ конфликт с другой вкладкой: «${c.file}» изменён в обеих. Здесь осталась версия этой вкладки, версия другой — «${c.copy}».`
+        : `⚠ конфликт с другой вкладкой: «${c.file}» изменён здесь, а там удалён. Здесь оставлен свой.`);
+      return out.join('\n');
+    }
+    // поля о файлах из ответа воркера — вызывающему MACH (их видно и в окне, см. vFiles)
+    const vFileFields = (r) => ({saved: r.saved, storeError: r.storeError, conflicts: r.conflicts, conflictCopies: r.conflictCopies,
+      conflictFiles: r.conflictFiles, merged: r.merged});
     async function vCall(msg, transfer, sec) {
       if (!V.on) return {k: 'fail', error: 'машина vos.js выключена (меню «ТамперОС: машина vos.js…»)'};
       try { await vStart(); } catch (e) { return {k: 'fail', error: e.message}; }
       const limit = sec || VOS_TIMEOUT;
       return new Promise((resolve) => {
         const id = ++V.seq;
-        const kill = (what) => { V.waiting.delete(id); resolve({k: 'fail', killed: true, error: `${what}: машина vos.js остановлена, её файлы и переменные пропали`}); vStop('остановлена по таймауту'); };
+        const kill = (what) => { V.waiting.delete(id); resolve({k: 'fail', killed: true, error: `${what}: машина vos.js остановлена, переменные Python пропали; файлы — как после последней законченной команды`}); vStop('остановлена по таймауту'); };
         let timer = setTimeout(() => {
           if (msg.k !== 'cell') return kill(`команда дольше ${limit} с`);
           V.w.postMessage({k: 'intr'});
           timer = setTimeout(() => kill(`ячейка дольше ${limit} с и не прервалась (долгая операция внутри C)`), 3000);
         }, limit * 1000);
-        V.waiting.set(id, (m) => { clearTimeout(timer); resolve(m); });
+        V.waiting.set(id, (m) => { clearTimeout(timer); vFiles(m); resolve(m); });
         V.w.postMessage(Object.assign({}, msg, {id}), transfer || []);
       });
     }
@@ -461,7 +506,8 @@
     //   stop()                                                          остановить машину (файлы /home остаются)
     const MACH = {
       name: 'pyodide',
-      status: () => ({backend: V.on ? 'pyodide + vos.js' : 'pyodide', state: K.state, mode: K.w ? kMode() : '', boots: K.boots, vos: V.on ? V.state : 'выключена'}),
+      status: () => ({backend: V.on ? 'pyodide + vos.js' : 'pyodide', state: K.state, mode: K.w ? kMode() : '', boots: K.boots, vos: V.on ? V.state : 'выключена',
+        vosFiles: {store: VOS_STORE, unsaved: V.files.err, conflicts: V.files.conflicts.slice(), merged: V.files.merged}}),
       runDoc: (doc, say) => request('tvp', doc, say),
       async cell(code) {
         try { const r = await kCall({k: 'py', code: String(code)}); return r.k === 'done' ? {ok: true, out: r.out, value: r.value} : {ok: false, error: r.error || r.k}; }
@@ -470,25 +516,25 @@
       // Команды — в машине vos.js (её файлы отдельно от /home Pyodide, пока у них нет общей файловой системы).
       async cmd(line) {
         const r = await vCall({k: 'cmd', line: String(line)});
-        return r.k === 'done' ? {ok: true, out: r.out, err: r.err, code: r.code, ms: r.ms} : {ok: false, error: r.error};
+        return r.k === 'done' ? Object.assign({ok: true, out: r.out, err: r.err, code: r.code, ms: r.ms, cut: r.cut}, vFileFields(r)) : {ok: false, error: r.error};
       },
       // Ячейки Python в vos.js (CPython 3.12.8 от clang): переменные живут между ячейками, stdout/stderr отдельно,
       // sh() внутри ячейки видит те же файлы, что cmd(). done: ok | error | interrupted. Ячейки Pyodide (cell) — как были.
       vos: {
         async cell(code, opt) {
           const r = await vCall({k: 'cell', code: String(code)}, null, opt && opt.timeout);
-          return r.k === 'done' ? {ok: r.done === 'ok', done: r.done, value: r.value, out: r.out, err: r.err, ms: r.ms} : {ok: false, done: 'error', error: r.error, killed: !!r.killed};
+          return r.k === 'done' ? Object.assign({ok: r.done === 'ok', done: r.done, value: r.value, out: r.out, err: r.err, ms: r.ms, cut: r.cut}, vFileFields(r)) : {ok: false, done: 'error', error: r.error, killed: !!r.killed};
         },
         cmd: (line) => MACH.cmd(line),
         // Документ ТВП в python3 машины vos.js (тот же раннер, журнал живёт в ядре). Пока не по умолчанию: петля
         // гоняет документы в Pyodide.
         async runDoc(doc) {
           const r = await vCall({k: 'tvp', doc: String(doc)}, null, 600);
-          if (r.k === 'done') return {ok: true, result: {summary: r.summary, results: r.results, journal: r.journal}};
+          if (r.k === 'done') return Object.assign({ok: true, result: {summary: r.summary, results: r.results, journal: r.journal}}, vFileFields(r));
           if (r.k === 'killed') {
             const s = r.slot || {};
             return {ok: true, result: {summary: `⏱ [${s.table}] строка ${s.n}: timeout >${s.t}s — слот не прервался, машина vos.js остановлена, ` +
-              `её файлы и переменные потеряны\n📊 total: прогон прерван`, results: [], journal: '', killed: true}};
+              `переменные Python пропали, файлы — как после последней законченной команды\n📊 total: прогон прерван`, results: [], journal: '', killed: true}};
           }
           return {ok: false, error: 'машина vos.js: ' + r.error};
         },
@@ -719,7 +765,7 @@
       return [
         `ТамперОС диагностика · ${new Date().toISOString()} · ${location.href}`,
         `скрипт: ${typeof GM_info !== 'undefined' ? GM_info.script.version + ' · ' + GM_info.scriptHandler + ' ' + GM_info.version : '?'}`,
-        `vos.js (sh, tcc): ${V.on ? V.state + (V.boots ? ' · запусков ' + V.boots : '') + (V.err ? ' · последняя ошибка: ' + V.err : '') : 'выключена'}`,
+        `vos.js (sh, tcc): ${V.on ? V.state + (V.boots ? ' · запусков ' + V.boots : '') + (V.err ? ' · последняя ошибка: ' + V.err : '') + ` · хранилище ${VOS_STORE}` + (V.files.err ? ' · НЕ СОХРАНЕНО: ' + V.files.err : '') + (V.files.conflicts.length ? ' · конфликтов ' + V.files.conflicts.length : '') + (V.files.merged ? ' · слияний ' + V.files.merged : '') : 'выключена'}`,
         `машина на этой странице: ${K.state} · режим ${K.w ? kMode() : (isolated() ? 'будет прерывание шага' : 'будет таймаут = перезапуск')}${K.info.version ? ' · Pyodide ' + K.info.version : ''}${K.boots ? ' · запусков ' + K.boots : ''}${K.err ? ' · последняя ошибка: ' + K.err : ''}`,
         `авто-прогон здесь: ${isAuto() ? 'вкл' : 'выкл'}`,
         `перехват: ${capRe ? 'шаблон ' + capRe : 'авто'}; потоков поймано ${CAPS.length}${CAPS.length ? ': ' + CAPS.map((c) => `#${c.id} ${shortUrl(c.url)} ${c.done ? c.bytes + ' байт' : 'идёт'}`).join(', ') : ''}`,
@@ -1141,7 +1187,9 @@
       sh.querySelectorAll('.tabs button[data-t]').forEach((b) => b.classList.toggle('on', b.dataset.t === wstate.tab));
       sh.querySelectorAll('.p').forEach((p) => { p.style.display = p.classList.contains(wstate.tab) ? '' : 'none'; });
       const sd = streamDocs();
-      sh.querySelector('.t').textContent = `ТамперОС · машина ${K.state}${K.w || K.ready ? ' (' + kMode() + ')' : ''} · перехват: ${capWhat || 'нет'} · потоков ${CAPS.length} · документов ${sd.length + cs.length}`;
+      sh.querySelector('.t').textContent = `ТамперОС · машина ${K.state}${K.w || K.ready ? ' (' + kMode() + ')' : ''} · перехват: ${capWhat || 'нет'} · потоков ${CAPS.length} · документов ${sd.length + cs.length}` +
+        (V.files.err ? ' · ⚠ файлы vos.js не сохранены' : V.files.conflicts.length ? ` · ⚠ конфликт файлов vos.js: ${V.files.conflicts.length}` : '');
+      { const mb = sh.querySelector('.tabs button[data-t="machine"]'); if (mb) mb.textContent = V.files.err || V.files.conflicts.length ? 'машина ⚠' : 'машина'; }
       if (wstate.collapsed) return;
       if (wstate.tab === 'streams') {
         if (CAPS.some((c) => !c.done)) wantRender(1000);     // «идёт N с» — только пока поток идёт
@@ -1488,7 +1536,7 @@ os.listdir('.')</textarea><button class="run">выполнить Python</button>
           <div class="vos"><input class="sh" style="width:70%" value="tcc hello.c -o hello && ./hello" placeholder="команда sh (машина vos.js)"> <button class="shr">выполнить в sh</button>
           <textarea class="vpy" rows="3" style="width:100%;box-sizing:border-box">import sys
 print(sys.version)
-sh("ls -l")</textarea><button class="vpr">выполнить в Python vos.js</button></div><pre class="sho"></pre><div class="ms"></div>`;
+sh("ls -l")</textarea><button class="vpr">выполнить в Python vos.js</button></div><pre class="vfs" style="color:#e0a040;white-space:pre-wrap"></pre><button class="vfc" hidden>понятно, убрать предупреждения</button><pre class="sho"></pre><div class="ms"></div>`;
         const $ = (c) => box.querySelector(c), say = (t) => { $('.ms').textContent = t; };
         $('.up').onclick = () => kStart().then(() => mFiles(box)).catch((e) => say('💥 ' + e.message));
         $('.rs').onclick = () => { if (K.w) K.w.terminate(); K.w = null; K.ready = null; for (const [id, cb] of K.waiting) cb({k: 'fail', id, error: 'перезапуск'}); K.waiting.clear(); kStart().then(() => mFiles(box)).catch((e) => say('💥 ' + e.message)); };
@@ -1524,14 +1572,16 @@ sh("ls -l")</textarea><button class="vpr">выполнить в Python vos.js</b
           const r = await MACH.vos.cell($('.vpy').value);
           $('.sho').textContent = r.error ? '💥 ' + r.error : `${r.out}${r.err ? '[stderr]\n' + r.err : ''}${r.value != null ? '→ ' + r.value + '\n' : ''}[${r.done}, ${r.ms} мс]`;
         };
+        $('.vfc').onclick = () => { V.files.conflicts = []; wantRender(); };
         $('.run').onclick = async () => {
           const r = await kCall({k: 'py', code: $('.code').value});
           $('.out').textContent = r.k === 'done' ? (r.out + (r.value ? '→ ' + r.value : '')) : r.k === 'killed' ? '⏱ остановлено' : '💥 ' + r.error;
           mFiles(box);
         };
       }
-      box.querySelector('.ms0').textContent = `машина этой страницы: ${K.state}${K.info.version ? ' · Pyodide ' + K.info.version : ''} · /home хранится в IndexedDB сайта ${location.host} · vos.js: ${V.on ? V.state : 'выключена (меню)'}`;
+      box.querySelector('.ms0').textContent = `машина этой страницы: ${K.state}${K.info.version ? ' · Pyodide ' + K.info.version : ''} · /home хранится в IndexedDB сайта ${location.host} · vos.js: ${V.on ? V.state + (V.state === 'готова' ? ' · её /home тоже в IndexedDB сайта (отдельно от Pyodide)' : '') : 'выключена (меню)'}`;
       box.querySelector('.vos').hidden = box.querySelector('.sho').hidden = !V.on;
+      { const t = V.on ? vFilesText() : ''; box.querySelector('.vfs').textContent = t; box.querySelector('.vfs').hidden = !t; box.querySelector('.vfc').hidden = !V.files.conflicts.length; }
       if (K.w && K.state === 'готова' && Date.now() - mFilesAt > 3000) mFiles(box).catch(() => {});
     }
 
