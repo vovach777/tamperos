@@ -23,7 +23,7 @@ function gmFor(tabName, win) {
     GM_removeValueChangeListener: (id) => listeners.delete(id),
     GM_getResourceText: (n) => fs.readFileSync(path.resolve(machineDir, { worker: 'worker.js', runner: 'runner_tamperos.py', vosworker: process.env.VOS_WORKER_FILE || '/home/claude/try046/root/mach/machworker.js' }[n]), 'utf8'),
     GM_getResourceURL: () => null,                   // hxbrowser.zip воркер возьмёт сам (fetch в node_worker_shim)
-    GM_registerMenuCommand: () => {},
+    GM_registerMenuCommand: (name, fn) => { (globalThis.__menu || (globalThis.__menu = {}))[name] = fn; },
     GM_setClipboard: (t) => { if (win && win.__clipSink) win.__clipSink(t); },
     GM_listValues: () => [...store.keys()],
   };
@@ -582,6 +582,35 @@ async function winGeom(ok) {
   console.log((c2 && c3 ? 'OK   ' : 'FAIL ') + '«□» разворачивает окно и возвращает обычный размер');
   return ok && c1 && c2 && c3;
 }
+// 0.5.6: отчёты — вкладка «отчёты» в окне ТамперОС, а не второе окно (на айфоне оно уходило под первое).
+async function repTab(ok) {
+  store.set('tos.win.rep.example', { x: 10, y: 10, collapsed: true, hidden: true, tab: 'loop', opened: true });
+  const R = tab('rep', 'https://rep.example/', '<!doctype html><body><p>текст</p></body>');
+  R.__TAMPEROS_TEST__ = true; R.innerWidth = 390; R.innerHeight = 800;
+  globalThis.__menu = {};
+  runUserscript(R, USER);
+  const boxes0 = R.document.querySelectorAll('.tos-box').length;
+  const key = Object.keys(globalThis.__menu).find((k) => /анализ страницы/.test(k));
+  await globalThis.__menu[key]();
+  const w = R.__tamperos.getWin(), sh = w.shadowRoot, st = R.__tamperos.wstate();
+  const pane = sh.querySelector('.p.rep');
+  const c1 = st.tab === 'rep' && !st.hidden && !st.collapsed && w.style.display !== 'none' && pane.style.display !== 'none' &&
+    /ТамперОС анализ страницы/.test(pane.querySelector('.rt').textContent) &&
+    sh.querySelector('.tabs button[data-t="rep"]').classList.contains('on') &&
+    R.document.querySelectorAll('.tos-box').length === boxes0 + 1;
+  console.log((c1 ? 'OK   ' : 'FAIL ') + `меню «анализ страницы»: спрятанное свёрнутое окно раскрылось на вкладке «отчёты», анализ внутри, отдельных окон нет (блоков ТамперОС ${R.document.querySelectorAll('.tos-box').length})`);
+  pane.querySelector('.rd').click();
+  const c2 = /ТамперОС диагностика/.test(pane.querySelector('.rt').textContent);
+  sh.querySelector('.tabs button[data-t="site"]').click();
+  const c3 = pane.style.display === 'none' && sh.querySelector('.p.site').style.display !== 'none';
+  sh.querySelector('.tabs button[data-t="rep"]').click();
+  const c4 = pane.style.display !== 'none' && /ТамперОС диагностика/.test(pane.querySelector('.rt').textContent);
+  const dk = Object.keys(globalThis.__menu).find((k) => /диагностика/.test(k));
+  globalThis.__menu[dk]();
+  const c5 = /в буфер/.test(pane.querySelector('.rst').textContent) && R.document.querySelectorAll('.tos-box').length === boxes0 + 1;
+  console.log((c2 && c3 && c4 && c5 ? 'OK   ' : 'FAIL ') + 'кнопка «диагностика» во вкладке, переход на другую вкладку и обратно сохраняет текст, меню «диагностика» пишет туда же');
+  return ok && c1 && c2 && c3 && c4 && c5;
+}
 // 0.4.7: ответ оборван по лимиту длины (как на oxalpha 2026-12-29): поток с finish_reason=length, в ответе
 // div.ox-continue-bar > button.ox-continue-btn. Петля жмёт «Продолжить», склеивает части (обрыв внутри блока кода,
 // продолжение снова открывает ```tvp) и только потом гоняет документ.
@@ -806,10 +835,10 @@ async function lossySite(ok) {
       const c2 = /документ 2:/.test(page) && /отправка == Copy: да/.test(page) && /область чата:/.test(page);
       console.log((c2 ? 'OK   ' : 'FAIL ') + 'анализ страницы: 2 документа, отправка совпала с кнопкой Copy сайта, дерево чата'); ok = ok && c2;
       t.showPanel('page');
-      const panel = [...C.document.querySelectorAll('.tos-box')].find((b) => b.shadowRoot.querySelector('.s'));
-      panel.shadowRoot.querySelector('.s').click();
-      for (let k = 0; k < 40 && !/сохранено/.test(panel.shadowRoot.querySelector('.st').textContent); k++) await new Promise((r) => setTimeout(r, 250));
-      const savedMsg = panel.shadowRoot.querySelector('.st').textContent;
+      const rp = t.getWin().shadowRoot.querySelector('.p.rep'), rq = (c) => rp.querySelector(c);   // 0.5.6: вкладка окна
+      rq('.rs').click();
+      for (let k = 0; k < 40 && !/сохранено/.test(rq('.rst').textContent); k++) await new Promise((r) => setTimeout(r, 250));
+      const savedMsg = rq('.rst').textContent;
       await new Promise((r) => setTimeout(r, 1500));
       const files = JSON.stringify((await C.__tamperos_k.kCall({ k: 'ls' })).files);
       const c3 = /сохранено: \/home\/tamperos-diag\//.test(savedMsg) && /tamperos-diag\//.test(files);
@@ -823,8 +852,8 @@ async function lossySite(ok) {
       const btn = C.document.createElement('button'); btn.textContent = 'Продолжить'; msg.appendChild(btn);
       const b2 = C.document.createElement('div'); b2.className = 'part'; msg.appendChild(b2);
       for (let k = 0; k < 5; k++) { b2.appendChild(C.document.createTextNode('ещё ' + k + ' ')); await new Promise((r) => setTimeout(r, 100)); }
-      for (let k = 0; k < 40 && !/остановка/.test(panel.shadowRoot.querySelector('.t').textContent); k++) await new Promise((r) => setTimeout(r, 500));
-      const rep = panel.shadowRoot.querySelector('.t').textContent;
+      for (let k = 0; k < 40 && !/остановка/.test(rq('.rt').textContent); k++) await new Promise((r) => setTimeout(r, 500));
+      const rep = rq('.rt').textContent;
       console.log(rep.split('\n').slice(0, 12).join('\n'));
       const c4 = /div\.msg\.bot/.test(rep) && /блоков под общим предком, куда шли изменения: 2/.test(rep) && /«Продолжить»/.test(rep);
       console.log((c4 ? 'OK   ' : 'FAIL ') + 'запись изменений: поток, 2 блока, кнопка «Продолжить»'); ok = ok && c4;
@@ -842,6 +871,7 @@ async function lossySite(ok) {
       ok = (await lazyKernel(ok));
       ok = (await siteSelectors(ok));
       ok = (await winGeom(ok));
+      ok = (await repTab(ok));
       console.log(ok ? 'E2E OK' : 'E2E FAIL');
       process.exit(ok ? 0 : 1);
     }

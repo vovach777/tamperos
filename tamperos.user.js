@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ТамперОС
 // @namespace    tamperos
-// @version      0.5.5
+// @version      0.5.6
 // @description  Харнесс в браузере: своя машина (Pyodide) прямо на странице чата; находит ТВП в ответах, гоняет и петлёй отдаёт результат модели.
 // @match        *://*/*
 // @noframes
@@ -235,7 +235,7 @@
       alert(`Авто-прогон на ${location.host}: ${a[location.host] ? 'включён' : 'выключен'}. Обнови страницу.`);
     });
     GM_registerMenuCommand('ТамперОС: окно (показать / спрятать)', () => toggleWin());
-    GM_registerMenuCommand('ТамперОС: диагностика (сразу в буфер)', () => { showPanel('diag'); copyOut(diagText()); panel.shadowRoot.querySelector('.st').textContent = 'диагностика скопирована в буфер — вставь её в чат'; });
+    GM_registerMenuCommand('ТамперОС: диагностика (сразу в буфер)', () => { showPanel('diag'); copyOut(diagText()); panel.q('.rst').textContent = 'диагностика скопирована в буфер — вставь её в чат'; });
     GM_registerMenuCommand('ТамперОС: показать поле ввода и кнопку', () => showInputs());
     GM_registerMenuCommand('ТамперОС: скопировать сессию петли (сразу в буфер)', async () => {
       const s = sess || (await sAll()).sort((a, b) => (a.started < b.started ? 1 : -1))[0];
@@ -936,37 +936,33 @@
       return out.join('\n');
     }
     const copyOut = (t) => { try { if (typeof GM_setClipboard === 'function') GM_setClipboard(t, 'text'); else navigator.clipboard.writeText(t); } catch (_) {} };
-    let panel = null;
+    // Отчёты (диагностика, анализ страницы, поток, запись изменений) — вкладка «отчёты» в окне ТамперОС,
+    // а не отдельное окно: на телефоне второе окно уходило под первое и его не было видно.
+    let panel = null;   // {kind, q(селектор)} — собранная вкладка «отчёты» или null
+    function buildRep(box) {
+      box.innerHTML = `<div class="rbt"><button class="rd">диагностика</button><button class="rp">анализ страницы</button><button class="rf">поток</button><button class="rr">● запись изменений</button><button class="rh">снять подсветку</button>
+        <button class="rc">скопировать</button><button class="rs">сохранить в /home машины</button></div>
+        <div class="rst muted"></div><pre class="rt"></pre>`;
+      const $ = (c) => box.querySelector(c);
+      panel = {kind: null, q: $};
+      $('.rd').onclick = () => fill('diag'); $('.rp').onclick = () => fill('page'); $('.rf').onclick = () => fill('stream');
+      $('.rr').onclick = () => { if (rec) stopRec('остановлено кнопкой'); else startRec(); };
+      $('.rh').onclick = unmark;
+      $('.rc').onclick = () => { copyOut($('.rt').textContent); $('.rst').textContent = 'скопировано'; };
+      $('.rs').onclick = async () => {
+        const name = `tamperos-diag/${location.host}-${new Date().toISOString().replace(/[:.]/g, '-')}-${panel.kind}.txt`;
+        $('.rst').textContent = 'сохраняю…';
+        const r = await request('save', $('.rt').textContent, (x) => { $('.rst').textContent = x; }, {path: name});
+        $('.rst').textContent = r.ok ? `сохранено: /home/${name}` : '💥 ' + r.error;
+      };
+    }
+    // Открыть окно на вкладке «отчёты» (развернуть, если свёрнуто или спрятано). kind — что показать сразу.
     function showPanel(kind) {
-      if (!panel) {
-        panel = document.createElement('div');
-        panel.className = 'tos-box';
-        panel.style.cssText = 'all:initial;position:fixed;right:10px;bottom:10px;z-index:2147483647;';
-        const sh = panel.attachShadow({mode: 'open'});
-        sh.innerHTML = `<style>
-          .w{font:12px/1.4 ui-monospace,Menlo,Consolas,monospace;width:min(60em,90vw);background:#fff;color:#111;border:2px solid #6a6;border-radius:8px;padding:8px;box-shadow:0 4px 20px #0006}
-          @media (prefers-color-scheme: dark){.w{background:#111;color:#cfc}}
-          pre{white-space:pre-wrap;max-height:60vh;overflow:auto;margin:6px 0;border:1px solid #8884;padding:4px}
-          button{font:inherit;cursor:pointer;margin-right:6px}
-        </style><div class="w"><b>ТамперОС</b>
-          <button class="d">диагностика</button><button class="p">анализ страницы</button><button class="f">поток</button><button class="r">● запись изменений</button><button class="h">снять подсветку</button>
-          <button class="c">скопировать</button><button class="s">сохранить в /home машины</button><button class="x">закрыть</button>
-          <span class="st"></span><pre class="t"></pre></div>`;
-        document.body.appendChild(panel);
-        const $ = (c) => sh.querySelector(c);
-        $('.d').onclick = () => fill('diag'); $('.p').onclick = () => fill('page'); $('.f').onclick = () => fill('stream');
-        $('.r').onclick = () => { if (rec) stopRec('остановлено кнопкой'); else startRec(); };
-        $('.h').onclick = unmark;
-        $('.x').onclick = () => { panel.remove(); panel = null; logSubs.delete(live); };
-        $('.c').onclick = () => { copyOut($('.t').textContent); $('.st').textContent = 'скопировано'; };
-        $('.s').onclick = async () => {
-          const name = `tamperos-diag/${location.host}-${new Date().toISOString().replace(/[:.]/g, '-')}-${panel.kind}.txt`;
-          $('.st').textContent = 'сохраняю…';
-          const r = await request('save', $('.t').textContent, (x) => { $('.st').textContent = x; }, {path: name});
-          $('.st').textContent = r.ok ? `сохранено: /home/${name}` : '💥 ' + r.error;
-        };
-      }
-      fill(kind);
+      wstate.tab = 'rep'; wstate.hidden = false; wstate.collapsed = false; wstate.opened = true; saveW();
+      ensureWin(true); winGeom();
+      if (!panel) buildRep(win.shadowRoot.querySelector('.p.rep'));
+      renderWin();
+      return kind ? fill(kind) : undefined;
     }
     // ---------- запись изменений DOM: куда ставить хук ----------
     // Пока идёт запись, сгенерируй ответ (или нажми «Продолжить»). Запись сама встанет через
@@ -1009,14 +1005,14 @@
       });
       mo.observe(document.body, {childList: true, subtree: true, characterData: true, characterDataOldValue: true});
       const tick = setInterval(() => {
-        const st = panel && panel.shadowRoot.querySelector('.st');
+        const st = panel && panel.q('.rst');
         if (st) st.textContent = `запись: ${Math.round((Date.now() - t0) / 1000)} с, узлов с изменениями ${stats.size}`;
         if (stats.size && Date.now() - last > QUIET_MS) stopRec(`тишина ${QUIET_MS / 1000} с`);
         else if (Date.now() - t0 > MAX_MS) stopRec('лимит ' + MAX_MS / 1000 + ' с');
       }, 500);
       rec = {mo, tick, stats, t0, ctl0};
       L('запись изменений DOM начата');
-      if (panel) { panel.kind = 'rec'; panel.shadowRoot.querySelector('.t').textContent = 'Запись идёт. Сгенерируй ответ в чате (или нажми «Продолжить»), запись сама встанет после тишины.'; }
+      if (panel) { panel.kind = 'rec'; panel.q('.rt').textContent = 'Запись идёт. Сгенерируй ответ в чате (или нажми «Продолжить»), запись сама встанет после тишины.'; }
     }
     function stopRec(why) {
       if (!rec) return;
@@ -1053,22 +1049,23 @@
       const text = out.join('\n');
       copyOut(text);
       L(`запись: ${stats.size} узлов, ${ctl.length} кнопок`);
-      if (!panel) showPanel('diag');
+      if (!panel) showPanel();
       panel.kind = 'rec';
-      panel.shadowRoot.querySelector('.t').textContent = text;
-      panel.shadowRoot.querySelector('.st').textContent = 'готово, скопировано: красное — поток, синее — блоки, оранжевое — кнопки';
+      panel.q('.rt').textContent = text;
+      panel.q('.rst').textContent = 'готово, скопировано: красное — поток, синее — блоки, оранжевое — кнопки';
     }
 
-    const live = (line) => { if (panel && panel.kind === 'diag') panel.shadowRoot.querySelector('.t').textContent += '\n' + line; };
+    const live = (line) => { if (panel && panel.kind === 'diag') panel.q('.rt').textContent += '\n' + line; };
     function fill(kind) {
+      if (!panel) return showPanel(kind);
       panel.kind = kind;
-      panel.shadowRoot.querySelector('.st').textContent = '';
-      const t = panel.shadowRoot.querySelector('.t');
+      panel.q('.rst').textContent = '';
+      const t = panel.q('.rt');
       if (kind === 'diag') { t.textContent = diagText(); logSubs.add(live); return; }
       logSubs.delete(live);
-      if (kind === 'stream') { const x = streamText(); t.textContent = x; copyOut(x); panel.shadowRoot.querySelector('.st').textContent = 'скопировано в буфер'; return; }
+      if (kind === 'stream') { const x = streamText(); t.textContent = x; copyOut(x); panel.q('.rst').textContent = 'скопировано в буфер'; return; }
       t.textContent = 'анализирую…';
-      return pageText().then((x) => { t.textContent = x; copyOut(x); panel.shadowRoot.querySelector('.st').textContent = 'скопировано в буфер'; });
+      return pageText().then((x) => { t.textContent = x; copyOut(x); panel.q('.rst').textContent = 'скопировано в буфер'; });
     }
 
     // ---------- плавающее окно ----------
@@ -1097,6 +1094,7 @@
       if (win && win.isConnected) { win.style.display = wstate.hidden ? 'none' : ''; return win; }
       if (!force && wstate.hidden) return null;
       win = document.createElement('div');
+      panel = null; logSubs.delete(live);
       win.className = 'tos-box';
       win.style.cssText = 'all:initial;position:fixed;z-index:2147483647;';
       const sh = win.attachShadow({mode: 'open'});
@@ -1116,9 +1114,11 @@
         .it{border-bottom:1px dashed #8886;padding:4px 0}
         .it pre{white-space:pre-wrap;margin:2px 0;max-height:12em;overflow:auto;opacity:.85}
         .muted{opacity:.6}
+        .rep button{font:inherit;cursor:pointer;margin:0 4px 4px 0}
+        .rep pre{white-space:pre-wrap;margin:4px 0;border:1px solid #8884;padding:4px}
       </style><div class="w"><div class="hd"><span class="v"></span><span class="t">ТамперОС</span><button class="mx" title="развернуть / обычный размер">□</button><button class="min" title="свернуть">_</button><button class="cls" title="спрятать (вернуть: меню Tampermonkey → ТамперОС: окно)">×</button></div>
-        <div class="main"><div class="tabs"><button data-t="loop">ТВП-петля</button><button data-t="streams">потоки</button><button data-t="docs">документы ТВП</button><button data-t="hx">hx v3</button><button data-t="machine">машина</button><button data-t="site">сайт</button><button data-t="sess">сессии</button><button data-t="log">журнал</button><button class="rep">отчёты…</button></div>
-        <div class="bd"><div class="p loop"></div><div class="p streams"></div><div class="p docs"></div><div class="p hx"></div><div class="p machine"></div><div class="p site"></div><div class="p sess"></div><pre class="p log"></pre></div></div></div>`;
+        <div class="main"><div class="tabs"><button data-t="loop">ТВП-петля</button><button data-t="streams">потоки</button><button data-t="docs">документы ТВП</button><button data-t="hx">hx v3</button><button data-t="machine">машина</button><button data-t="site">сайт</button><button data-t="sess">сессии</button><button data-t="log">журнал</button><button data-t="rep">отчёты</button></div>
+        <div class="bd"><div class="p loop"></div><div class="p streams"></div><div class="p docs"></div><div class="p hx"></div><div class="p machine"></div><div class="p site"></div><div class="p sess"></div><pre class="p log"></pre><div class="p rep"></div></div></div></div>`;
       document.documentElement.appendChild(win);
       const $ = (c) => sh.querySelector(c), hd = $('.hd'), wb = $('.w');
       // Размер: тянуть за правый нижний угол (resize), запоминается для сайта вместе с позицией. Окно всегда
@@ -1157,8 +1157,7 @@
       $('.min').onclick = () => { wstate.collapsed = !wstate.collapsed; if (wstate.collapsed) wstate.max = false; saveW(); winGeom(); renderWin(); };
       $('.v').title = 'версия скрипта ТамперОС';
       $('.cls').onclick = () => { wstate.hidden = true; saveW(); win.style.display = 'none'; };
-      sh.querySelectorAll('.tabs button[data-t]').forEach((b) => { b.onclick = () => { wstate.tab = b.dataset.t; saveW(); renderWin(); }; });
-      $('.rep').onclick = () => showPanel('page');
+      sh.querySelectorAll('.tabs button[data-t]').forEach((b) => { b.onclick = () => { if (b.dataset.t === 'rep') return showPanel(panel && panel.kind ? null : 'page'); wstate.tab = b.dataset.t; saveW(); renderWin(); }; });
       logSubs.add((line) => { if (win && wstate.tab === 'log' && !wstate.collapsed) { const l = sh.querySelector('.log'); l.textContent += line + '\n'; } });
       return win;
     }
