@@ -609,7 +609,29 @@ async function repTab(ok) {
   globalThis.__menu[dk]();
   const c5 = /в буфер/.test(pane.querySelector('.rst').textContent) && R.document.querySelectorAll('.tos-box').length === boxes0 + 1;
   console.log((c2 && c3 && c4 && c5 ? 'OK   ' : 'FAIL ') + 'кнопка «диагностика» во вкладке, переход на другую вкладку и обратно сохраняет текст, меню «диагностика» пишет туда же');
-  return ok && c1 && c2 && c3 && c4 && c5;
+  // 0.5.8: буфер. writeText отказывает (нет нажатия), execCommand('copy') даёт false, GM_setClipboard не подтверждает:
+  // окно не говорит «скопировано», текст выделен для долгого нажатия. Потом writeText работает — тогда «скопировано».
+  let wt = 0;
+  Object.defineProperty(R.navigator, 'clipboard', { configurable: true, value: { writeText: () => { wt++; return Promise.reject(new Error('NotAllowedError')); } } });
+  let ex = 0; R.document.execCommand = (c) => { ex++; return false; };
+  const rst = () => pane.querySelector('.rst').textContent;
+  pane.querySelector('.rc').click();
+  await new Promise((r) => setTimeout(r, 50));
+  const mid = rst();
+  await new Promise((r) => setTimeout(r, 1700));
+  const ta = pane.querySelector('textarea.cpt'), sel = ta ? ta.value.slice(ta.selectionStart, ta.selectionEnd) : '';
+  const c6 = wt === 1 && ex === 1 && !/(^|[^е])скопировано/.test(mid) && /не скопировалось/.test(rst()) && !/^скопировано/.test(rst()) && sel.length > 20 && /ТамперОС диагностика/.test(sel);
+  console.log((c6 ? 'OK   ' : 'FAIL ') + `буфер отказал (writeText ${wt}, execCommand ${ex}): «${mid}» → «${rst()}», выделено ${sel.length} симв.`);
+  pane.querySelector('.rp').click();
+  await new Promise((r) => setTimeout(r, 1900));
+  const c7 = /ТамперОС анализ страницы/.test(pane.querySelector('.rt').textContent) && !/скопировано в буфер$/.test(rst()) && /нажми «скопировать»/.test(rst());
+  console.log((c7 ? 'OK   ' : 'FAIL ') + `анализ страницы без нажатия не обещает буфер: «${rst()}»`);
+  Object.defineProperty(R.navigator, 'clipboard', { configurable: true, value: { writeText: (t) => { wt++; R.__clip = t; return Promise.resolve(); } } });
+  pane.querySelector('.rc').click();
+  await new Promise((r) => setTimeout(r, 50));
+  const c8 = rst() === 'скопировано в буфер' && /ТамперОС анализ страницы/.test(R.__clip || '');
+  console.log((c8 ? 'OK   ' : 'FAIL ') + `writeText сработал по кнопке: «${rst()}»`);
+  return ok && c1 && c2 && c3 && c4 && c5 && c6 && c7 && c8;
 }
 // 0.4.7: ответ оборван по лимиту длины (как на oxalpha 2026-12-29): поток с finish_reason=length, в ответе
 // div.ox-continue-bar > button.ox-continue-btn. Петля жмёт «Продолжить», склеивает части (обрыв внутри блока кода,

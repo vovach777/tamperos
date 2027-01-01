@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ТамперОС
 // @namespace    tamperos
-// @version      0.5.7
+// @version      0.5.8
 // @description  Харнесс в браузере: своя машина (Pyodide) прямо на странице чата; находит ТВП в ответах, гоняет и петлёй отдаёт результат модели.
 // @match        *://*/*
 // @noframes
@@ -235,12 +235,12 @@
       alert(`Авто-прогон на ${location.host}: ${a[location.host] ? 'включён' : 'выключен'}. Обнови страницу.`);
     });
     GM_registerMenuCommand('ТамперОС: окно (показать / спрятать)', () => toggleWin());
-    GM_registerMenuCommand('ТамперОС: диагностика (сразу в буфер)', () => { showPanel('diag'); copyOut(diagText()); panel.q('.rst').textContent = 'диагностика скопирована в буфер — вставь её в чат'; });
+    GM_registerMenuCommand('ТамперОС: диагностика (сразу в буфер)', () => { showPanel('diag'); copyAuto(panel.q('.rt').textContent, (x) => { panel.q('.rst').textContent = x; }, 'диагностика'); });
     GM_registerMenuCommand('ТамперОС: показать поле ввода и кнопку', () => showInputs());
     GM_registerMenuCommand('ТамперОС: скопировать сессию петли (сразу в буфер)', async () => {
       const s = sess || (await sAll()).sort((a, b) => (a.started < b.started ? 1 : -1))[0];
       if (!s) return alert('Сессий ТВП-петли на этом сайте ещё нет.');
-      copyOut(sMd(s)); alert(`Сессия ${s.id} (${s.steps} шагов) скопирована в буфер.`);
+      copyAuto(sMd(s), (x) => alert(`Сессия ${s.id} (${s.steps} шагов): ${x.replace(/нажми «скопировать»/, 'скопируй её во вкладке «сессии» кнопкой «скопировать»')}.`), 'сессия');
     });
     GM_registerMenuCommand('ТамперОС: селекторы этого сайта…', () => { wstate.tab = 'site'; wstate.hidden = true; toggleWin(); });
     GM_registerMenuCommand('ТамперОС: анализ страницы', () => showPanel('page'));
@@ -749,7 +749,11 @@
       // «копировать сводку» — коротко, для пересылки модели: строки 📊 и провалы. «копировать всё» — для диагностики.
       const short = shortReport(r.result);
       const full = () => fullReport(r.result, source, doc);
-      const btnCopy = (cls, text) => { const b = q(box, cls); b.hidden = false; b.onclick = () => { copyOut(typeof text === 'function' ? text() : text); say('скопировано'); }; };
+      const btnCopy = (cls, text) => { const b = q(box, cls); b.hidden = false; b.onclick = () => {
+        const t = typeof text === 'function' ? text() : text;
+        // при отказе буфера текст показывается и выделяется здесь же, для долгого нажатия
+        copyNow(t, say, q(box, '.sum'));
+      }; };
       btnCopy('.cs', short); btnCopy('.ca', full);
       const det = q(box, 'details');
       det.hidden = !rows.length;
@@ -946,7 +950,62 @@
       });
       return out.join('\n');
     }
-    const copyOut = (t) => { try { if (typeof GM_setClipboard === 'function') GM_setClipboard(t, 'text'); else navigator.clipboard.writeText(t); } catch (_) {} };
+    // ---------- буфер обмена ----------
+    // Браузер (Safari особенно) пишет в буфер только внутри нажатия; после await или из меню Tampermonkey нажатия
+    // уже нет. Поэтому два пути, и «скопировано» — только когда путь подтвердил успех:
+    //  copyNow(text, say, sel) — синхронно в обработчике кнопки: clipboard.writeText, при отказе textarea + execCommand,
+    //    потом GM_setClipboard. Не вышло — честная строка и выделенный текст (sel — элемент с текстом) для долгого нажатия.
+    //  copyAuto(text, say, what) — без нажатия: только GM_setClipboard; без его подтверждения — «нажми „скопировать“».
+    // say(строка) пишет итог туда, где человек его увидит.
+    function gmCopy(t, cb) {
+      if (typeof GM_setClipboard !== 'function') return false;
+      let called = false;
+      try { GM_setClipboard(t, 'text', () => { called = true; cb && cb(true); }); } catch (_) { return false; }
+      if (cb) setTimeout(() => { if (!called) cb(false); }, 1500);
+      return true;
+    }
+    function execCopy(t) {
+      const ta = document.createElement('textarea');
+      ta.value = t; ta.setAttribute('readonly', ''); ta.className = 'tos-box';
+      ta.style.cssText = 'all:initial;position:fixed;left:0;top:0;width:1px;height:1px;opacity:0;font-size:16px;';
+      const prev = document.activeElement;
+      try {
+        (document.body || document.documentElement).appendChild(ta);
+        ta.focus({preventScroll: true}); ta.select(); ta.setSelectionRange(0, t.length);
+        return document.execCommand && document.execCommand('copy') === true;
+      } catch (_) { return false; } finally { ta.remove(); try { if (prev && prev.focus) prev.focus({preventScroll: true}); } catch (_) {} }
+    }
+    // Текст для ручного копирования: поле textarea рядом с элементом after, текст в нём выделен. Выделение через Range
+    // внутри shadow DOM браузеры вправе не принять (корень диапазона не документ), выделение в поле работает везде.
+    function pickBox(after, t) {
+      try {
+        let ta = after.parentNode.querySelector(':scope > textarea.cpt');
+        if (!ta) { ta = document.createElement('textarea'); ta.className = 'cpt'; ta.readOnly = true; ta.rows = 8; ta.style.cssText = 'width:100%;box-sizing:border-box;font:inherit;font-size:16px'; after.parentNode.insertBefore(ta, after); }
+        ta.value = t; ta.focus({preventScroll: false}); ta.select(); ta.setSelectionRange(0, t.length);
+        return true;
+      } catch (_) { return false; }
+    }
+    function copyNow(t, say, sel) {
+      const fail = () => {
+        const el = typeof sel === 'function' ? sel() : sel, picked = !!el && pickBox(el, t);
+        if (gmCopy(t, (ok) => say(ok ? 'Tampermonkey сообщил, что скопировал: проверь вставкой' + (picked ? '; если пусто — текст выделен в поле рядом, долгое нажатие → «Скопировать»' : '')
+          : '⚠ не скопировалось' + (picked ? ': текст выделен в поле рядом, долгое нажатие → «Скопировать»' : ': выдели текст отчёта долгим нажатием и скопируй')))) { say('отправлено в буфер через Tampermonkey, жду подтверждения…'); return; }
+        say('⚠ не скопировалось' + (picked ? ': текст выделен в поле рядом, долгое нажатие → «Скопировать»' : ': выдели текст отчёта долгим нажатием и скопируй'));
+      };
+      const clip = navigator.clipboard;
+      if (clip && typeof clip.writeText === 'function') {
+        let p; try { p = clip.writeText(t); } catch (_) { p = Promise.reject(); }
+        Promise.resolve(p).then(() => say('скопировано в буфер'), () => { if (execCopy(t)) say('скопировано в буфер'); else fail(); });
+        return;
+      }
+      if (execCopy(t)) return say('скопировано в буфер');
+      fail();
+    }
+    function copyAuto(t, say, what) {
+      const w = what || 'готово';
+      if (gmCopy(t, (ok) => say(ok ? `${w}; Tampermonkey сообщил, что скопировал в буфер (если вставка пустая — нажми «скопировать»)` : `${w}; в буфер не подтверждено — нажми «скопировать»`))) say(`${w}; отправляю в буфер через Tampermonkey…`);
+      else say(`${w}; нажми «скопировать»`);
+    }
     // Отчёты (диагностика, анализ страницы, поток, запись изменений) — вкладка «отчёты» в окне ТамперОС,
     // а не отдельное окно: на телефоне второе окно уходило под первое и его не было видно.
     let panel = null;   // {kind, q(селектор)} — собранная вкладка «отчёты» или null
@@ -959,7 +1018,7 @@
       $('.rd').onclick = () => fill('diag'); $('.rp').onclick = () => fill('page'); $('.rf').onclick = () => fill('stream');
       $('.rr').onclick = () => { if (rec) stopRec('остановлено кнопкой'); else startRec(); };
       $('.rh').onclick = unmark;
-      $('.rc').onclick = () => { copyOut($('.rt').textContent); $('.rst').textContent = 'скопировано'; };
+      $('.rc').onclick = () => copyNow($('.rt').textContent, (x) => { $('.rst').textContent = x; }, $('.rt'));
       $('.rs').onclick = async () => {
         const name = `tamperos-diag/${location.host}-${new Date().toISOString().replace(/[:.]/g, '-')}-${panel.kind}.txt`;
         $('.rst').textContent = 'сохраняю…';
@@ -1058,25 +1117,26 @@
       ctl.forEach((b) => { out.push(`  «${b.textContent.trim().slice(0, 40) || b.getAttribute('aria-label')}» ${domPath(b)}`); mark(b, '#c80', 'кнопка'); });
       out.push(`  до записи были: ${ctl0.map((x) => '«' + x.slice(0, 30) + '»').join(', ') || 'нет'}`);
       const text = out.join('\n');
-      copyOut(text);
       L(`запись: ${stats.size} узлов, ${ctl.length} кнопок`);
       if (!panel) showPanel();
       panel.kind = 'rec';
       panel.q('.rt').textContent = text;
-      panel.q('.rst').textContent = 'готово, скопировано: красное — поток, синее — блоки, оранжевое — кнопки';
+      copyAuto(text, (x) => { if (panel) panel.q('.rst').textContent = x + ' · красное — поток, синее — блоки, оранжевое — кнопки'; }, 'запись готова');
     }
 
     const live = (line) => { if (panel && panel.kind === 'diag') panel.q('.rt').textContent += '\n' + line; };
     function fill(kind) {
       if (!panel) return showPanel(kind);
+      { const old = panel.q('textarea.cpt'); if (old) old.remove(); }
       panel.kind = kind;
       panel.q('.rst').textContent = '';
       const t = panel.q('.rt');
       if (kind === 'diag') { t.textContent = diagText(); logSubs.add(live); return; }
       logSubs.delete(live);
-      if (kind === 'stream') { const x = streamText(); t.textContent = x; copyOut(x); panel.q('.rst').textContent = 'скопировано в буфер'; return; }
+      const st = (x) => { if (panel && panel.kind === kind) panel.q('.rst').textContent = x; };
+      if (kind === 'stream') { const x = streamText(); t.textContent = x; copyAuto(x, st); return; }
       t.textContent = 'анализирую…';
-      return pageText().then((x) => { t.textContent = x; copyOut(x); panel.q('.rst').textContent = 'скопировано в буфер'; });
+      return pageText().then((x) => { t.textContent = x; copyAuto(x, st); });
     }
 
     // ---------- плавающее окно ----------
@@ -1668,7 +1728,7 @@ sh("ls -l")</textarea><button class="vpr">выполнить в Python vos.js</b
     }
     function sessPanel(box) {
       if (!box.firstChild) {
-        box.innerHTML = `<div><button class="rf">обновить</button> <span class="muted">сессии ТВП-петли на ${location.host} (IndexedDB сайта)</span></div><div class="ls"></div><pre class="view" style="max-height:40vh;overflow:auto"></pre>`;
+        box.innerHTML = `<div><button class="rf">обновить</button> <span class="muted">сессии ТВП-петли на ${location.host} (IndexedDB сайта)</span></div><div class="ls"></div><div class="cst muted"></div><pre class="view" style="max-height:40vh;overflow:auto"></pre>`;
         box.querySelector('.rf').onclick = () => { box.querySelector('.ls').textContent = ''; sessPanel(box); };
       }
       const ls = box.querySelector('.ls');
@@ -1682,7 +1742,7 @@ sh("ls -l")</textarea><button class="vpr">выполнить в Python vos.js</b
           it.innerHTML = `<div class="h"></div><button data-a="v">смотреть</button> <button data-a="c">скопировать</button> <button data-a="md">.md</button> <button data-a="j">.jsonl</button> <button data-a="r" title="стартовый промпт с той же целью и итогом прошлых шагов — вставляется в поле ввода нового чата">Resume</button>`;
           it.querySelector('.h').textContent = `${s.id}${sess && sess.id === s.id ? ' (текущая)' : ''} · шагов ${s.steps} · ${s.status} · ${cut(s.goal || '—', 80)}`;
           it.querySelector('[data-a="v"]').onclick = () => { box.querySelector('.view').textContent = sMd(s); };
-          it.querySelector('[data-a="c"]').onclick = () => { copyOut(sMd(s)); box.querySelector('.view').textContent = 'скопировано в буфер: ' + s.id; };
+          it.querySelector('[data-a="c"]').onclick = () => { const v = box.querySelector('.view'); v.textContent = sMd(s); copyNow(v.textContent, (x) => { box.querySelector('.cst').textContent = `${s.id}: ${x}`; }, v); };
           it.querySelector('[data-a="md"]').onclick = () => sDownload(`tamperos-session-${s.id}.md`, sMd(s), 'text/markdown');
           it.querySelector('[data-a="j"]').onclick = () => sDownload(`tamperos-session-${s.id}.jsonl`, sJsonl(s), 'application/x-ndjson');
           it.querySelector('[data-a="r"]').onclick = () => {
