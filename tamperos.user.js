@@ -34,12 +34,21 @@
 
   // Журнал диагностики: в консоль с префиксом [tamperos] и в кольцевой буфер этой вкладки.
   const LOG = [], LOG_MAX = 400, logSubs = new Set();
+  // Одна и та же строка подряд (петля ждёт и повторяет статус) — не новая запись: у последней растёт счётчик «×N».
+  let logLast = '', logRep = 0;
   function L(msg) {
-    const line = `${new Date().toISOString().slice(11, 23)} ${msg}`;
+    const ts = new Date().toISOString().slice(11, 23);
+    if (msg === logLast && LOG.length) { logRep++; LOG[LOG.length - 1] = `${ts} ${msg} (×${logRep + 1})`; return; }
+    logLast = msg; logRep = 0;
+    const line = `${ts} ${msg}`;
     LOG.push(line); if (LOG.length > LOG_MAX) LOG.shift();
     console.log('[tamperos]', msg);
     for (const f of logSubs) try { f(line); } catch (_) {}
   }
+
+  // Нарушения CSP на странице, как их сообщил браузер (для раздела «что разрешает сайт»). Только слушатель события.
+  const CSPV = [];
+  try { document.addEventListener('securitypolicyviolation', (e) => { if (CSPV.length < 30) CSPV.push({at: Date.now(), dir: e.effectiveDirective || e.violatedDirective || '?', uri: String(e.blockedURI || '').replace(/[?#].*$/, '')}); }, true); } catch (_) {}
 
   // ===================================================================== ПЕРЕХВАТ ПОТОКА
   // Скрипт стартует на document-start, чтобы обернуть fetch/XHR/EventSource страницы раньше, чем сайт ими
@@ -297,7 +306,7 @@
       alert(`Авто-прогон на ${location.host}: ${a[location.host] ? 'включён' : 'выключен'}. Обнови страницу.`);
     });
     GM_registerMenuCommand('ТамперОС: окно (показать / спрятать)', () => toggleWin());
-    GM_registerMenuCommand('ТамперОС: диагностика (сразу в буфер)', () => { showPanel('diag'); copyAuto(panel.q('.rt').textContent, (x) => { panel.q('.rst').textContent = x; }, 'диагностика'); });
+    GM_registerMenuCommand('ТамперОС: диагностика (сразу в буфер)', () => Promise.resolve(showPanel('diag')).then(() => copyAuto(panel.q('.rt').textContent, (x) => { panel.q('.rst').textContent = x; }, 'диагностика с пробами')));
     GM_registerMenuCommand('ТамперОС: показать поле ввода и кнопку', () => showInputs());
     GM_registerMenuCommand('ТамперОС: скопировать сессию петли (сразу в буфер)', async () => {
       const s = sess || (await sAll()).sort((a, b) => (a.started < b.started ? 1 : -1))[0];
@@ -311,7 +320,7 @@
       const v = prompt('RegExp адреса, чьи ответы читать (пусто — авто: event-stream, ndjson, адрес чат-API)', GM_getValue('tos.capture', ''));
       if (v !== null) { GM_setValue('tos.capture', v.trim()); alert('Сохранено. Обнови страницу.'); }
     });
-    GM_registerMenuCommand('ТамперОС: запись изменений страницы', () => { showPanel('diag'); startRec(); });
+    GM_registerMenuCommand('ТамперОС: запись изменений страницы', () => { showPanel('diag', {probe: false}); startRec(); });
 
     // ---------- машина: Pyodide в воркере прямо на этой странице ----------
     // Одна страница чата — один скрипт — своя машина в окружении этой страницы. Никаких вкладок и каналов
@@ -334,9 +343,12 @@
       if (m) { const b = atob(m[1]), a = new Uint8Array(b.length); for (let i = 0; i < b.length; i++) a[i] = b.charCodeAt(i); return a.buffer; }
       return (await fetch(u)).arrayBuffer();
     }
+    // Отказ загрузки машины за доли секунды — обычно запрет страницы (CSP), а не сеть: время отказа пишем в ошибку.
+    const fastNote = (ms) => ` (отказ через ${ms} мс${ms < 300 ? ': так быстро обычно отказывает CSP страницы, а не сеть' : ''})`;
     function kStart() {
       if (K.ready) return K.ready;
       K.boots++;
+      const kT0 = Date.now();
       K.ready = (async () => {
         kSay('загрузка…');
         const src = res('worker'), runner = res('runner');
@@ -363,7 +375,10 @@
           L(`машина: режим ${kMode()} (crossOriginIsolated=${isolated()})`);
           w.postMessage({k: 'init', runner, hxzip, ib: K.ib ? K.ib.buffer : undefined}, hxzip ? [hxzip] : []);
         });
-      })().catch((e) => { K.ready = null; K.err = e.message; if (K.w) { K.w.terminate(); K.w = null; } kSay('ошибка: ' + e.message); throw e; });
+      })().catch((e) => {
+        if (/не поднялся: /.test(e.message) && !/отказ через/.test(e.message)) e = new Error(e.message + fastNote(Date.now() - kT0));
+        K.ready = null; K.err = e.message; if (K.w) { K.w.terminate(); K.w = null; } kSay('ошибка: ' + e.message); throw e;
+      });
       return K.ready;
     }
     function onWorker(e) {
@@ -442,6 +457,118 @@
     const VOS_PY = 'https://cdn.jsdelivr.net/gh/vovach777/vos-packages@a76e85c/python3/3.12.8-3/python3.vwpk';
     // IndexedDB и так своя у каждого сайта (воркер живёт на странице сайта); имя с хостом — чтобы было видно, чьё это.
     const VOS_STORE = 'tamperos:' + location.host;
+
+    // ---------- что разрешает сайт: живые пробы, только по нажатию «диагностика» ----------
+    // Отдельный пробный воркер из blob (машины не трогаем): WebAssembly, eval, new Function, fetch и importScripts
+    // с cdn.jsdelivr.net (так грузятся vos.js и Pyodide), IndexedDB на своей пробной базе. Каждая проба со сроком,
+    // зависшая не держит отчёт. Политику сайта не меняем и не обходим: пробуем то же, что делают машины, и пишем итог.
+    const PYO_JS = 'https://cdn.jsdelivr.net/pyodide/v0.27.2/full/pyodide.js';   // тот же адрес, что PYODIDE_URL в worker.js
+    const PR = {at: 0, ms: 0, running: false, r: {}};
+    const PROBE_SRC = `// ТамперОС: пробы разрешений сайта (одноразовый воркер, машины не трогает)
+const V = [];
+if (typeof self.addEventListener === 'function') self.addEventListener('securitypolicyviolation', (e) => { if (V.length < 20) V.push((e.effectiveDirective || e.violatedDirective || '?') + ' запретил ' + String(e.blockedURI || '').replace(/[?#].*$/, '')); });
+const err = (x) => { const t = (((x && x.name) || 'Error') + ': ' + ((x && x.message) || String(x))).replace(/\\s+/g, ' ').trim(); return t.length > 220 ? t.slice(0, 220) + '…' : t; };
+const lim = (p, ms, what) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('нет ответа за ' + ms / 1000 + ' с (' + what + ')')), ms))]);
+self.onmessage = async (e) => {
+  const {fetchUrl, importUrl} = e.data, out = {};
+  const put = (k, v) => { out[k] = v; postMessage({k, v}); };
+  try { new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])); put('wasm', 'да'); } catch (x) { put('wasm', 'нет: ' + err(x)); }
+  try { put('eval', (0, eval)('6*7') === 42 ? 'да' : 'нет: вернул не то'); } catch (x) { put('eval', 'нет: ' + err(x)); }
+  try { put('fn', new Function('return 6*7')() === 42 ? 'да' : 'нет: вернул не то'); } catch (x) { put('fn', 'нет: ' + err(x)); }
+  try {
+    const t0 = Date.now(), name = 'tamperos-probe-' + Math.random().toString(36).slice(2);
+    await lim(new Promise((res, rej) => {
+      const q = indexedDB.open(name, 1);
+      q.onupgradeneeded = () => q.result.createObjectStore('s');
+      q.onerror = () => rej(q.error || new Error('open'));
+      q.onblocked = () => rej(new Error('open заблокирован'));
+      q.onsuccess = () => {
+        const db = q.result, tx = db.transaction('s', 'readwrite');
+        tx.objectStore('s').put('42', 'k');
+        tx.onerror = () => rej(tx.error || new Error('put'));
+        tx.oncomplete = () => {
+          const g = db.transaction('s').objectStore('s').get('k');
+          g.onerror = () => rej(g.error || new Error('get'));
+          g.onsuccess = () => { db.close(); const d = indexedDB.deleteDatabase(name); d.onsuccess = d.onerror = d.onblocked = () => (g.result === '42' ? res() : rej(new Error('прочитано не то'))); };
+        };
+      };
+    }), 4000, 'IndexedDB');
+    put('idbw', 'да: открыть, записать, прочитать, удалить (' + (Date.now() - t0) + ' мс)');
+  } catch (x) { put('idbw', 'нет: ' + err(x)); }
+  { const t0 = Date.now(), ac = typeof AbortController === 'function' ? new AbortController() : null, tm = setTimeout(() => ac && ac.abort(), 5000);
+    try { const r = await fetch(fetchUrl, {method: 'HEAD', cache: 'no-store', signal: ac ? ac.signal : undefined}); put('fetch', (r.ok ? 'да: ' : 'нет: ') + 'HTTP ' + r.status + ' (' + (Date.now() - t0) + ' мс)'); }
+    catch (x) { put('fetch', 'нет: ' + err(x) + ' (' + (Date.now() - t0) + ' мс)'); }
+    clearTimeout(tm); }
+  put('v1', V.slice());
+  // importScripts синхронный и может висеть: он последний, остальное уже отправлено
+  { const t0 = Date.now(); try { importScripts(importUrl); put('imp', 'да (' + (Date.now() - t0) + ' мс)'); } catch (x) { put('imp', 'нет: ' + err(x) + ' (' + (Date.now() - t0) + ' мс)'); } }
+  await new Promise((r) => setTimeout(r, 30));
+  put('v2', V.slice());
+  postMessage({k: 'end'});
+};`;
+    function runProbes(onUpdate) {
+      if (PR.running) return PR.running;
+      const t0 = Date.now(), r = PR.r = {}; PR.at = t0; PR.ms = 0;
+      const up = () => { try { onUpdate && onUpdate(); } catch (_) {} };
+      const v0 = CSPV.length;
+      const pageSide = (async () => {
+        r.coi = `crossOriginIsolated: ${isolated() ? 'да' : 'нет'}; SharedArrayBuffer: ${typeof SharedArrayBuffer === 'function' ? 'есть' : 'нет'}` +
+          (isolated() ? ' — шаг Python прерывается без перезапуска' : ' — без изоляции шаг Python не прервать: по сроку машина перезапускается (файлы /home остаются)');
+        try {
+          const est = navigator.storage && navigator.storage.estimate ? await Promise.race([navigator.storage.estimate(), new Promise((q) => setTimeout(() => q(null), 3000))]) : undefined;
+          r.est = est === undefined ? 'не проверено: navigator.storage.estimate нет' : est === null ? 'не проверено: нет ответа за 3 с' : `занято ${(est.usage / 1048576).toFixed(1)} МБ из ${(est.quota / 1048576).toFixed(0)} МБ`;
+        } catch (e) { r.est = 'нет: ' + e.message; }
+        const metas = [...document.querySelectorAll('meta[http-equiv]')].filter((m) => /content-security-policy/i.test(m.getAttribute('http-equiv'))).map((m) => (m.getAttribute('content') || '').trim());
+        r.meta = metas.length ? metas.join(' | ') : 'нет (правила в заголовке ответа страницы скрипт не запрашивает)';
+        up();
+      })();
+      const workerSide = new Promise((done) => {
+        const url = URL.createObjectURL(new Blob([PROBE_SRC], {type: 'text/javascript'}));
+        let w = null, how = '';
+        try { w = new Worker(url); how = 'new Worker скрипта'; }
+        catch (e) { try { w = new (unsafeWindow.Worker)(url); how = 'Worker страницы'; } catch (e2) { r.worker = 'нет: ' + (e2.message || e.message); } }
+        if (!w) { URL.revokeObjectURL(url); up(); return done(); }
+        let fin = false;
+        const end = (why) => { if (fin) return; fin = true; clearTimeout(tm); try { w.terminate(); } catch (_) {} URL.revokeObjectURL(url);
+          for (const k of ['wasm', 'eval', 'fn', 'idbw', 'fetch', 'imp']) if (!r[k]) r[k] = 'не проверено: ' + why;
+          up(); done(); };
+        const tm = setTimeout(() => end(r.worker ? 'проба не ответила за 15 с' : 'воркер не ответил за 15 с'), 15000);
+        w.onerror = (e) => { if (!r.worker) r.worker = 'нет: ' + (e.message || 'воркер не запустился (обычно CSP: worker-src/script-src без blob:)'); end('воркер не запустился'); };
+        w.onmessage = (e) => {
+          const m = e.data || {};
+          if (!r.worker) r.worker = 'да (' + how + ')';
+          if (m.k === 'end') return end('');
+          if (m.k === 'v1' || m.k === 'v2') r.wv = m.v; else r[m.k] = m.v;
+          up();
+        };
+        w.postMessage({fetchUrl: VOS_BASE + 'packages/base.vwpk', importUrl: PYO_JS});
+      });
+      PR.running = Promise.all([pageSide, workerSide]).then(() => {
+        PR.ms = Date.now() - t0; r.pv = CSPV.slice(v0).map((x) => `${x.dir} запретил ${x.uri}`); PR.running = false; up();
+      });
+      up();
+      return PR.running;
+    }
+    const hostOf = (u) => { try { return new URL(u).host; } catch (_) { return u; } };
+    function permsText() {
+      if (!PR.at) return ['— что разрешает сайт — (пробы запускает кнопка «диагностика»)'];
+      const r = PR.r, q = (v) => v || (PR.running ? 'проверяю…' : 'не проверено');
+      const vs = [...new Set([...(r.wv || []), ...(r.pv || [])])];
+      const old = CSPV.filter((x) => x.at < PR.at).map((x) => `${x.dir} запретил ${x.uri}`);
+      return [`— что разрешает сайт (живые пробы ${new Date(PR.at).toISOString().slice(11, 19)}${PR.running ? ', идут…' : `, ${PR.ms} мс`}) —`,
+        `воркер из blob: ${q(r.worker)}`,
+        `WebAssembly в воркере: ${q(r.wasm)}${/^нет/.test(r.wasm || '') ? ' — без этого не работает ни одна машина (нужен \'wasm-unsafe-eval\' в script-src)' : ''}`,
+        `eval в воркере: ${q(r.eval)}`,
+        `new Function в воркере: ${q(r.fn)}`,
+        `fetch с ${hostOf(VOS_BASE)} (так грузится vos.js, connect-src): ${q(r.fetch)}`,
+        `importScripts с ${hostOf(PYO_JS)} (так грузится Pyodide, script-src): ${q(r.imp)}`,
+        `IndexedDB в воркере (файлы машин): ${q(r.idbw)}`,
+        `хранилище сайта: ${q(r.est)}`,
+        q(r.coi),
+        `CSP в meta страницы: ${q(r.meta)}`,
+        `нарушения CSP во время проб: ${vs.length ? vs.join('; ') : PR.running ? 'пока нет' : 'не было'}`,
+        ...(old.length ? [`нарушения CSP раньше на этой странице: ${[...new Set(old)].slice(-8).join('; ')}`] : [])];
+    }
     const VOS_TIMEOUT = 60;
     const V = {w: null, ready: null, seq: 0, waiting: new Map(), state: 'не запущена', err: '', boots: 0, on: !!GM_getValue('tos.vos', false),
       files: {err: '', conflicts: [], merged: 0, loaded: null}};
@@ -458,9 +585,17 @@
       for (const t of VS.timers.values()) clearTimeout(t);
       VS.timers.clear(); wantRender();
     }
+    // Ядро vos.js глотает сетевую ошибку загрузки пакета и пишет «не найден base.vwpk»: файл на месте, не прошёл запрос.
+    function vosBootText(msg, ms) {
+      const m = /не найден base\.vwpk по адресу (\S+)/.exec(msg);
+      if (!m) return msg + fastNote(ms);
+      let host = m[1]; try { host = new URL(m[1]).host; } catch (_) {}
+      return `не загрузился base.vwpk с хоста ${host} (${m[1]}): запрос не прошёл${fastNote(ms)}; причина может быть в CSP сайта или в сети, политику сайта скрипт не обходит`;
+    }
     function vStart() {
       if (V.ready) return V.ready;
       V.boots++;
+      const vT0 = Date.now();
       V.ready = new Promise((resolve, reject) => {
         const src = res('vosworker');
         if (!src) throw new Error('у скрипта нет ресурса vosworker (переустанови скрипт по ссылке)');
@@ -479,7 +614,7 @@
             L(`vos.js: готова, команд BusyBox ${m.applets}; файлы ${m.storeLoaded ? 'подняты из хранилища сайта' : 'пока пустые (хранилище сайта ещё не заведено)'}`);
             wantRender(); resolve(true); return;
           }
-          if (m.k === 'bootfail') { clearTimeout(t); reject(new Error('vos.js не поднялась: ' + m.error)); return; }
+          if (m.k === 'bootfail') { clearTimeout(t); reject(new Error('vos.js не поднялась: ' + vosBootText(String(m.error), Date.now() - vT0))); return; }
           if (m.k === 'slot') { vSlot(m); return; }
           if (m.k === 'slotend') { vSlotEnd(m); return; }
           // воркер SubQ (machworker.js) шлёт вывод по ходу {k:'out', id, fd, text} с тем же id, что у запроса: это не ответ
@@ -874,7 +1009,8 @@
         `ТамперОС диагностика · ${new Date().toISOString()} · ${location.href}`,
         `скрипт: ${typeof GM_info !== 'undefined' ? GM_info.script.version + ' · ' + GM_info.scriptHandler + ' ' + GM_info.version : '?'}`,
         `vos.js (sh, tcc): ${V.on ? V.state + (V.boots ? ' · запусков ' + V.boots : '') + (V.err ? ' · последняя ошибка: ' + V.err : '') + ` · хранилище ${VOS_STORE}` + (V.files.err ? ' · НЕ СОХРАНЕНО: ' + V.files.err : '') + (V.files.conflicts.length ? ' · конфликтов ' + V.files.conflicts.length : '') + (V.files.merged ? ' · слияний ' + V.files.merged : '') : 'выключена'}`,
-        `машина на этой странице: ${K.state} · режим ${K.w ? kMode() : (isolated() ? 'будет прерывание шага' : 'будет таймаут = перезапуск')}${K.info.version ? ' · Pyodide ' + K.info.version : ''}${K.boots ? ' · запусков ' + K.boots : ''}${K.err ? ' · последняя ошибка: ' + K.err : ''}`,
+        `машина Pyodide на этой странице: ${K.state} · режим ${K.w ? kMode() : (isolated() ? 'будет прерывание шага' : 'будет таймаут = перезапуск')}${K.info.version ? ' · Pyodide ' + K.info.version : ''}${K.boots ? ' · запусков ' + K.boots : ''}${K.err ? ' · последняя ошибка: ' + K.err : ''}`,
+        ...permsText(),
         `авто-прогон здесь: ${isAuto() ? 'вкл' : 'выкл'}`,
         `перехват: ${capRe ? 'шаблон ' + capRe : 'авто'}; потоков поймано ${CAPS.length}${CAPS.length ? ': ' + CAPS.map((c) => `#${c.id} ${shortUrl(c.url)} ${c.done ? c.bytes + ' байт' : 'идёт'}`).join(', ') : ''}`,
         ...capSamples(),
@@ -1154,12 +1290,12 @@
       };
     }
     // Открыть окно на вкладке «отчёты» (развернуть, если свёрнуто или спрятано). kind — что показать сразу.
-    function showPanel(kind) {
+    function showPanel(kind, opt) {
       wstate.tab = 'rep'; wstate.hidden = false; wstate.collapsed = false; wstate.opened = true; saveW();
       ensureWin(true); winGeom();
       if (!panel) buildRep(win.shadowRoot.querySelector('.p.rep'));
       renderWin();
-      return kind ? fill(kind) : undefined;
+      return kind ? fill(kind, opt) : undefined;
     }
     // ---------- запись изменений DOM: куда ставить хук ----------
     // Пока идёт запись, сгенерируй ответ (или нажми «Продолжить»). Запись сама встанет через
@@ -1252,13 +1388,19 @@
     }
 
     const live = (line) => { if (panel && panel.kind === 'diag') panel.q('.rt').textContent += '\n' + line; };
-    function fill(kind) {
+    function fill(kind, opt) {
       if (!panel) return showPanel(kind);
       { const old = panel.q('textarea.cpt'); if (old) old.remove(); }
       panel.kind = kind;
       panel.q('.rst').textContent = '';
       const t = panel.q('.rt');
-      if (kind === 'diag') { t.textContent = diagText(); logSubs.add(live); return; }
+      if (kind === 'diag') {
+        t.textContent = diagText(); logSubs.add(live);
+        if (opt && opt.probe === false) return;
+        const st = (x) => { if (panel && panel.kind === 'diag') panel.q('.rst').textContent = x; };
+        st('пробы «что разрешает сайт» идут, отчёт дополняется…');
+        return runProbes(() => { if (panel && panel.kind === 'diag') panel.q('.rt').textContent = diagText(); }).then(() => st('пробы готовы: «скопировать» берёт полный отчёт'));
+      }
       logSubs.delete(live);
       const st = (x) => { if (panel && panel.kind === kind) panel.q('.rst').textContent = x; };
       if (kind === 'stream') { const x = streamText(); t.textContent = x; copyAuto(x, st); return; }
@@ -1757,19 +1899,19 @@
     }
     function mPanel(box) {
       if (!box.firstChild) {
-        box.innerHTML = `<div class="ms0"></div>
+        box.innerHTML = `<div class="ms0"></div><div class="ms1"></div><b>Pyodide</b>
           <div><button class="up">запустить</button> <button class="rs" title="остановить воркер и поднять заново (переменные ядра пропадут, /home останется)">перезапустить</button>
           <button class="ls">обновить список</button> <button class="dz">выгрузить /home в zip</button></div>
           <div>загрузить: <label>файлы <input type="file" class="uf" multiple></label> <label>папку <input type="file" class="ud" webkitdirectory multiple></label> <label>zip <input type="file" class="uz" accept=".zip"></label></div>
           <pre class="files">(список появится после запуска)</pre>
           <div><textarea class="code" rows="3" style="width:100%;box-sizing:border-box">import sys, os
 print(sys.version)
-os.listdir('.')</textarea><button class="run">выполнить Python</button></div><pre class="out"></pre>
-          <div class="vos"><input class="sh" style="width:70%" value="tcc hello.c -o hello && ./hello" placeholder="команда sh (машина vos.js)"> <button class="shr">выполнить в sh</button>
+os.listdir('.')</textarea><button class="run">выполнить в Pyodide</button></div><pre class="out"></pre><div class="ms"></div>
+          <div class="vos"><b>vos.js</b><br><input class="sh" style="width:70%" value="tcc hello.c -o hello && ./hello" placeholder="команда sh (машина vos.js)"> <button class="shr">выполнить в sh</button>
           <textarea class="vpy" rows="3" style="width:100%;box-sizing:border-box">import sys
 print(sys.version)
-sh("ls -l")</textarea><button class="vpr">выполнить в Python vos.js</button></div><pre class="vfs" style="color:#e0a040;white-space:pre-wrap"></pre><button class="vfc" hidden>понятно, убрать предупреждения</button><pre class="sho"></pre><div class="ms"></div>`;
-        const $ = (c) => box.querySelector(c), say = (t) => { $('.ms').textContent = t; };
+sh("ls -l")</textarea><button class="vpr">выполнить в Python vos.js</button></div><pre class="vfs" style="color:#e0a040;white-space:pre-wrap"></pre><button class="vfc" hidden>понятно, убрать предупреждения</button><pre class="sho"></pre>`;
+        const $ = (c) => box.querySelector(c), say = (t) => { $('.ms').textContent = (/^💥/.test(t) ? 'Pyodide: ' : '') + t; };
         $('.up').onclick = () => kStart().then(() => mFiles(box)).catch((e) => say('💥 ' + e.message));
         $('.rs').onclick = () => { if (K.w) K.w.terminate(); K.w = null; K.ready = null; for (const [id, cb] of K.waiting) cb({k: 'fail', id, error: 'перезапуск'}); K.waiting.clear(); kStart().then(() => mFiles(box)).catch((e) => say('💥 ' + e.message)); };
         $('.ls').onclick = () => mFiles(box).catch((e) => say('💥 ' + e.message));
@@ -1796,22 +1938,23 @@ sh("ls -l")</textarea><button class="vpr">выполнить в Python vos.js</b
           if (!V.on) { $('.sho').textContent = 'машина vos.js выключена: меню «ТамперОС: машина vos.js…»'; return; }
           await vCall({k: 'write', path: 'hello.c', data: new TextEncoder().encode('#include <stdio.h>\nint main(void) { printf("Hello from tcc in this page\\n"); return 0; }\n').buffer}).catch(() => {});
           const r = await MACH.cmd($('.sh').value);
-          $('.sho').textContent = r.ok ? `${r.out}${r.err ? '[stderr]\n' + r.err : ''}[код ${r.code}, ${r.ms} мс]` : '💥 ' + r.error;
+          $('.sho').textContent = r.ok ? `${r.out}${r.err ? '[stderr]\n' + r.err : ''}[код ${r.code}, ${r.ms} мс]` : 'vos.js: 💥 ' + r.error;
         };
         $('.vpr').onclick = async () => {
           if (!V.on) { $('.sho').textContent = 'машина vos.js выключена: меню «ТамперОС: машина vos.js…»'; return; }
           $('.sho').textContent = 'выполняю… (первый раз vos.js качает Python, около 9 МБ)';
           const r = await MACH.vos.cell($('.vpy').value);
-          $('.sho').textContent = r.error ? '💥 ' + r.error : `${r.out}${r.err ? '[stderr]\n' + r.err : ''}${r.value != null ? '→ ' + r.value + '\n' : ''}[${r.done}, ${r.ms} мс]`;
+          $('.sho').textContent = r.error ? 'vos.js: 💥 ' + r.error : `${r.out}${r.err ? '[stderr]\n' + r.err : ''}${r.value != null ? '→ ' + r.value + '\n' : ''}[${r.done}, ${r.ms} мс]`;
         };
         $('.vfc').onclick = () => { V.files.conflicts = []; wantRender(); };
         $('.run').onclick = async () => {
           const r = await kCall({k: 'py', code: $('.code').value});
-          $('.out').textContent = r.k === 'done' ? (r.out + (r.value ? '→ ' + r.value : '')) : r.k === 'killed' ? '⏱ остановлено' : '💥 ' + r.error;
+          $('.out').textContent = r.k === 'done' ? (r.out + (r.value ? '→ ' + r.value : '')) : r.k === 'killed' ? '⏱ остановлено' : 'Pyodide: 💥 ' + r.error;
           mFiles(box);
         };
       }
-      box.querySelector('.ms0').textContent = `машина этой страницы: ${K.state}${K.info.version ? ' · Pyodide ' + K.info.version : ''} · /home хранится в IndexedDB сайта ${location.host} · vos.js: ${V.on ? V.state + (V.state === 'готова' ? ' · её /home тоже в IndexedDB сайта (отдельно от Pyodide)' : '') : 'выключена (меню)'}`;
+      box.querySelector('.ms0').textContent = `машина Pyodide (кнопки ▶ и петля): ${K.state}${K.info.version ? ' · Pyodide ' + K.info.version : ''} · /home хранится в IndexedDB сайта ${location.host}`;
+      box.querySelector('.ms1').textContent = `машина vos.js (sh, tcc): ${V.on ? V.state + (V.state === 'готова' ? ' · её /home тоже в IndexedDB сайта (отдельно от Pyodide)' : '') : 'выключена (меню)'}`;
       box.querySelector('.vos').hidden = box.querySelector('.sho').hidden = !V.on;
       { const t = V.on ? vFilesText() : ''; box.querySelector('.vfs').textContent = t; box.querySelector('.vfs').hidden = !t; box.querySelector('.vfc').hidden = !V.files.conflicts.length; }
       if (K.w && K.state === 'готова' && Date.now() - mFilesAt > 3000) mFiles(box).catch(() => {});
@@ -2170,10 +2313,20 @@ sh("ls -l")</textarea><button class="vpr">выполнить в Python vos.js</b
       if (e.type === 'pointercancel' || e.type === 'touchcancel') return stageRevert('касание отменено');
       stgTimer = setTimeout(() => stageRevert('нажатие не дошло до кнопки'), 800);
     }
+    // Твоя отправка без подставки (результата нет, петля ждёт тебя): это твоё сообщение и новый ход. Нужна там, где
+    // сообщения человека на странице не находятся (на Cohere первые строки человека выглядят как строки модели).
+    function tlHumanSend(text, how, base) {
+      if (!tl.on || stg || tl.pending || tl.preamble || !text.trim() || tlIsOurs(text.trim())) return;
+      tl.userH = hhash(text.trim()); tl.humanAt = Date.now();
+      tl.steps = tl.goalSteps = tl.loops = tl.empty = 0; tl.hist = []; tlDropHold(); chipHide();
+      tl.sentAt = base.at; tl.lastCap = base.cap;     // отсчёт с момента нажатия: поток ответа мог начаться раньше, чем мы узнали, что ушло
+      sLog('human', {text: text.trim()}); L(`ТВП-петля: твоё сообщение ушло (${how}) — новый ход`);
+    }
     function tlClick(e) {
       if (tl.mode !== 'attach') return;
       const x = atSendBtn(e); if (!x) return;
       if (busyStop(e)) return;
+      if (!stg && !tl.pending && !tl.preamble) tlHumanSend(fieldRead(x.el), 'кнопка', {at: Date.now(), cap: CAPS.length ? CAPS[CAPS.length - 1].id : 0});
       if (!stg && (tl.pending || tl.preamble) && !tl.busy) {       // click без касания (мышь без pointerdown, клавиатура)
         const user = fieldRead(x.el);
         if (needStage(user)) stageSend(x.el, user);
@@ -2186,7 +2339,11 @@ sh("ls -l")</textarea><button class="vpr">выполнить в Python vos.js</b
       const el = inputBox(); if (!el || !(e.target === el || el.contains(e.target))) return;
       if (busyStop(e)) return;
       if (stg && stg.chip) { const x = stg; setTimeout(() => { if (stg === x && !fieldRead(x.el).startsWith(x.text)) stageCommit('Enter'); }, 400); return; }
-      if (stg || !(tl.pending || tl.preamble)) { markGuard(e, el); return; }
+      if (stg || !(tl.pending || tl.preamble)) {
+        if (markGuard(e, el)) return;
+        if (!stg) { const v = fieldRead(el), base = {at: Date.now(), cap: CAPS.length ? CAPS[CAPS.length - 1].id : 0}; setTimeout(() => { if (v.trim() && !fieldRead(el).startsWith(v)) tlHumanSend(v, 'Enter', base); }, 400); }   // ушло — сайт очистил поле
+        return;
+      }
       const user = fieldRead(el);
       if (!needStage(user)) { markGuard(e, el); return; }
       const x = stageSend(el, user); if (!x) return;
@@ -2215,6 +2372,7 @@ sh("ls -l")</textarea><button class="vpr">выполнить в Python vos.js</b
     function tlStart() {
       if (tl.mode === 'attach') {
         tlFresh(); tl.total = 0; tl.userH = userH(); tl.preamble = true; tl.pending = '';
+        tl.lastCap = CAPS.length ? CAPS[CAPS.length - 1].id : 0; tl.sentAt = Infinity;   // до твоей первой отправки потоки — не ответ
         tlBadge(); tlSay('включено: стартовый промпт уйдёт вместе с твоим первым сообщением (это и будет цель)');
         return;
       }
@@ -2269,7 +2427,10 @@ sh("ls -l")</textarea><button class="vpr">выполнить в Python vos.js</b
     }
     // Поток ответа на наше сообщение: все потоки, начатые после отправки. Пока хоть один идёт — ждём конца.
     // Из законченных берём тот, где больше текста (рядом бывают служебные запросы: заголовок чата, счётчики).
-    function tlStreams() { return CAPS.filter((c) => c.id > tl.lastCap && c.t0 + 1000 >= tl.sentAt && !c.service); }   // служебные потоки очереди — не ответ
+    // Ответ модели — не обычный GET: список моделей, счётчики, куки-баннеры приходят GET-ом. GET-поток (EventSource,
+    // text/event-stream как очередь Gradio, ndjson) — ответ может быть.
+    const answerish = (c) => (c.method || 'GET').toUpperCase() !== 'GET' || c.kind === 'eventsource' || /event-stream|ndjson|x-stream/i.test(c.ct || '');
+    function tlStreams() { return CAPS.filter((c) => c.id > tl.lastCap && c.t0 + 1000 >= tl.sentAt && !c.service && answerish(c)); }   // служебные потоки очереди — не ответ
     function tlStreamReply() {
       const cs = tlStreams();
       if (!cs.length || cs.some((c) => !c.done)) return null;
@@ -2296,6 +2457,7 @@ sh("ls -l")</textarea><button class="vpr">выполнить в Python vos.js</b
         tlSay('ты написал в чат — петля продолжает, жду ответ модели');
       }
       if (!tl.on || tl.busy || tl.limit || tl.wait || tl.hold) return;
+      if (tl.sentAt === Infinity) { tlSay('жду твоё первое сообщение: стартовый промпт уйдёт вместе с ним'); return; }
       const cs = tlStreams();
       const live = cs.find((c) => !c.done);
       if (live) { tlSay(`жду конца ответа: поток #${live.id} идёт, ${assemble(live).text.length} симв.`); return; }
@@ -2571,6 +2733,6 @@ sh("ls -l")</textarea><button class="vpr">выполнить в Python vos.js</b
     if (window.__TAMPEROS_TEST__) window.__tamperos_s = {sAll, sMd, getSess: () => sess};
     if (window.__TAMPEROS_TEST__) window.__tamperos_tl = {tl, TLC, tlTakeLast, tlStart, tlStop, tlGoOn, TL_PROMPT, inputsText, sel, selSrc, inputBox, sendBtn, tlPutPending, tlArm};
     if (window.__TAMPEROS_TEST__) window.__tamperos_hx = {state: () => ({hxLoop, hxBusy, hxStatus, hxLastObs, hx}), hxNew, hxStep, setLoop: (v) => { hxLoop = v; }};
-    if (window.__TAMPEROS_TEST__) window.__tamperos = {serialize, clusters, rootOf, markers, diagText, pageText, streamText, showPanel, startRec, stopRec, CAPS, pick, renderWin, toggleWin, getWin: () => win, wstate: () => wstate};
+    if (window.__TAMPEROS_TEST__) window.__tamperos = {L, serialize, clusters, rootOf, markers, diagText, pageText, streamText, showPanel, startRec, stopRec, CAPS, pick, renderWin, toggleWin, getWin: () => win, wstate: () => wstate};
   }
 })();

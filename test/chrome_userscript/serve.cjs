@@ -7,10 +7,12 @@ const page = '<!doctype html><meta charset=utf-8><title>chat</title><body><form>
 http.createServer((q, r) => {
   const u = decodeURIComponent(q.url.split('?')[0]);
   const h = { 'Cache-Control': 'no-store' };
-  if (u.startsWith('/csp')) h['Content-Security-Policy'] = CSP;
+  if (u.startsWith('/cspx')) h['Content-Security-Policy'] = CSP.replace(" 'wasm-unsafe-eval'", '');   // и чужие хосты, и WebAssembly под запретом
+  else if (u.startsWith('/csp')) h['Content-Security-Policy'] = CSP;
   if (u === '/' || u.startsWith('/csp') || u.startsWith('/chat')) { r.writeHead(200, { ...h, 'Content-Type': 'text/html' }); return r.end(page); }
   if (u === '/us.js') {
-    const s = fs.readFileSync(us, 'utf8').split('https://cdn.jsdelivr.net/gh/vovach777/').join('http://' + q.headers.host + '/cdn/');
+    const raw = fs.readFileSync(us, 'utf8');
+    const s = process.argv[4] === 'raw' ? raw : raw.split('https://cdn.jsdelivr.net/gh/vovach777/').join('http://' + q.headers.host + '/cdn/');   // raw: настоящие адреса (perms.mjs)
     r.writeHead(200, { ...h, 'Content-Type': 'text/javascript' }); return r.end(s);
   }
   const f = path.join(root, u);

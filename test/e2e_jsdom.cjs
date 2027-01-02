@@ -60,6 +60,14 @@ function tab(name, url, html) {
       const b = blobs.get(url);
       (b && b.text ? b.text() : Promise.resolve('')).then((src) => {
         if (this.dead) return;
+        if (/ТамперОС: пробы разрешений сайта/.test(src)) {
+          w.__probes = (w.__probes || 0) + 1;
+          this.w = new NodeWorker(path.join(here, 'probe_shim.cjs'), { workerData: { src, net: w.__probeNet || 'ok' } });
+          this.w.on('message', (d) => this.onmessage && this.onmessage({ data: d }));
+          this.w.on('error', (e) => this.onerror && this.onerror(e));
+          for (const [m, t] of this.q) this.w.postMessage(m, t);
+          this.q = null; return;
+        }
         const vos = /Машина vos\.js для ТамперОС|machworker\.js — машина vos\.js/.test(src);
         this.w = vos ? new NodeWorker(path.join(here, 'vos_node.cjs'), { workerData: { dir: process.env.VOS_DIR || '/home/claude/try046/root', worker: process.env.VOS_WORKER_FILE || (/machworker\.js — машина/.test(src) ? '/home/claude/try046/root/mach/machworker.js' : '') } })
           : new NodeWorker(path.join(here, 'node_worker_shim.cjs'), { workerData: { machineDir, failBoot: !!w.__failBoot } });
@@ -775,7 +783,7 @@ async function repTab(ok) {
   sh.querySelector('.tabs button[data-t="rep"]').click();
   const c4 = pane.style.display !== 'none' && /ТамперОС диагностика/.test(pane.querySelector('.rt').textContent);
   const dk = Object.keys(globalThis.__menu).find((k) => /диагностика/.test(k));
-  globalThis.__menu[dk]();
+  await globalThis.__menu[dk]();
   const c5 = /в буфер/.test(pane.querySelector('.rst').textContent) && R.document.querySelectorAll('.tos-box').length === boxes0 + 1;
   console.log((c2 && c3 && c4 && c5 ? 'OK   ' : 'FAIL ') + 'кнопка «диагностика» во вкладке, переход на другую вкладку и обратно сохраняет текст, меню «диагностика» пишет туда же');
   // 0.5.8: буфер. writeText отказывает (нет нажатия), execCommand('copy') даёт false, GM_setClipboard не подтверждает:
@@ -870,6 +878,100 @@ async function lazyKernel(ok) {
   console.log((c3 ? 'OK   ' : 'FAIL ') + 'отрендеренная таблица с | в слоте: мост вернул \\|, раннер посчитал: ' + (pr.ok ? pr.result.summary.split('\n').pop() : pr.error));
   console.log((c2 ? 'OK   ' : 'FAIL ') + `▶ поднял машину на этой же странице (воркеров ${P.__workers}): ${st.split('\n').find((l) => /total/.test(l))}`);
   return ok && c1 && c2 && c3;
+}
+
+// 0.5.11: «что разрешает сайт» в диагностике — живые пробы по нажатию «диагностика» (его вопрос 2027-01-02).
+async function sitePerms(ok) {
+  const run = async (name, net) => {
+    const P = tab(name, `https://${name}.example/`, `<!doctype html><head><meta http-equiv="Content-Security-Policy" content="script-src 'self' blob:; connect-src 'self'"></head><body><p>x</p></body>`);
+    P.__TAMPEROS_TEST__ = true; P.__probeNet = net;
+    runUserscript(P, USER);
+    await new Promise((q) => setTimeout(q, 600));
+    const before = P.__probes || 0;
+    P.__tamperos.showPanel(null);
+    const pane = P.__tamperos.getWin().shadowRoot.querySelector('.p.rep');
+    pane.querySelector('.rd').click();
+    const first = pane.querySelector('.rt').textContent;
+    for (let i = 0; i < 40 && !/пробы готовы/.test(pane.querySelector('.rst').textContent); i++) await new Promise((q) => setTimeout(q, 250));
+    return { before, first, full: pane.querySelector('.rt').textContent, st: pane.querySelector('.rst').textContent, probes: P.__probes || 0 };
+  };
+  const a = await run('permok', 'ok');
+  const sec = (t) => t.split('\n').filter((l, i, all) => { const s0 = all.findIndex((x) => /^— что разрешает сайт/.test(x)); return s0 >= 0 && i >= s0 && i < s0 + 13; }).join('\n');
+  const c1 = a.before === 0 && /— что разрешает сайт \(живые пробы .*идут…\) —/.test(a.first) && /проверяю…/.test(a.first);
+  console.log((c1 ? 'OK   ' : 'FAIL ') + `без нажатия проб нет (${a.before}); по «диагностика» отчёт сразу, пробы дописываются («проверяю…»)`);
+  const A = sec(a.full);
+  const c2 = /пробы готовы/.test(a.st) && a.probes === 1 && /воркер из blob: да/.test(A) && /WebAssembly в воркере: да/.test(A) && /eval в воркере: да/.test(A) && /new Function в воркере: да/.test(A) &&
+    /fetch с cdn\.jsdelivr\.net .*: да: HTTP 200/.test(A) && /importScripts с cdn\.jsdelivr\.net .*: да/.test(A) && /IndexedDB в воркере .*: да: открыть, записать, прочитать, удалить/.test(A) &&
+    /crossOriginIsolated: нет; SharedArrayBuffer: /.test(A) && /CSP в meta страницы: script-src 'self' blob:; connect-src 'self'/.test(A);
+  console.log((c2 ? 'OK   ' : 'FAIL ') + 'сеть пускает: все пробы «да», meta CSP показан:\n' + A.split('\n').map((l) => '    ' + l).join('\n'));
+  const b = await run('permcsp', 'csp');
+  const B = sec(b.full);
+  const c3 = /fetch с cdn\.jsdelivr\.net .*: нет: TypeError: Failed to fetch/.test(B) && /importScripts с cdn\.jsdelivr\.net .*: нет: NetworkError: .*failed to load/.test(B) && /WebAssembly в воркере: да/.test(B);
+  console.log((c3 ? 'OK   ' : 'FAIL ') + 'сеть или CSP не пускают: fetch и importScripts «нет» с причиной, остальное «да»');
+  return ok && c1 && c2 && c3;
+}
+
+// 0.5.11: петля на Cohere (живая диагностика 2027-01-02). Поток v2 как у сайта: блок рассуждений (index 0), текст в
+// блоке index 1, message-end, [DONE]. GET со списком моделей — не ответ модели. Сообщения человека на странице не
+// находятся (первые строки человека на Cohere как строки модели) — твоя отправка кнопкой сама новый ход. Журнал без
+// одинаковых строк подряд.
+async function cohereLoop(ok) {
+  const X = tab('cohloop', 'https://dashboard.cohere.example/playground/chat', '<!doctype html><body><div class="feed"></div><div class="box"><textarea placeholder="Message..." id="in"></textarea><button class="send">Send ⏎</button></div></body>');
+  X.__TAMPEROS_TEST__ = true; X.TextDecoder = TextDecoder;
+  const replies = ['Проверяю.\n```\n!table: a\n| 1 | `!?1 + 1 == 2` |\n```', 'Привет! Чем помочь?', '```\n!table: b\n| 1 | `!?2 * 2 == 4` |\n```'];
+  let turn = 0; const seen = [];
+  const d = (o) => 'data: ' + JSON.stringify(o) + '\n\n';
+  X.fetch = async (u, o) => {
+    const enc = new TextEncoder();
+    if (!o || (o.method || 'GET') === 'GET') return new Response('{"models":[{"name":"command-a-reasoning"}]}', { status: 200, headers: { 'content-type': 'application/json' } });
+    const text = replies[Math.min(turn, replies.length - 1)]; turn++;
+    const ev = [d({ id: 'x' + turn, type: 'message-start', delta: { message: { role: 'assistant', content: [], tool_plan: '', tool_calls: [], citations: [] } } }),
+      d({ type: 'content-start', index: 0, delta: { message: { content: { type: 'thinking', thinking: '' } } } }),
+      d({ type: 'content-delta', index: 0, delta: { message: { content: { thinking: 'The' } } } }), d({ type: 'content-delta', index: 0, delta: { message: { content: { thinking: ' user wants' } } } }),
+      d({ type: 'content-end', index: 0 }), d({ type: 'content-start', index: 1, delta: { message: { content: { type: 'text', text: '' } } } })];
+    for (let i = 0; i < text.length; i += 7) ev.push(d({ type: 'content-delta', index: 1, delta: { message: { content: { text: text.slice(i, i + 7) } } } }));
+    ev.push(d({ type: 'content-end', index: 1 }), d({ type: 'message-end', delta: { finish_reason: 'COMPLETE', usage: { billed_units: { input_tokens: 4, output_tokens: 9 } } } }), 'data: [DONE]\n\n');
+    const body = new ReadableStream({ async start(ctl) { for (const e of ev) { ctl.enqueue(enc.encode(e)); await new Promise((q) => setTimeout(q, 2)); } ctl.close(); } });
+    return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  };
+  runUserscript(X, USER);
+  const L = X.__tamperos_tl, T = X.__tamperos, ta = X.document.getElementById('in'), btn = X.document.querySelector('.send');
+  const feed = (t) => { const b = X.document.createElement('div'); b.className = 'bubble'; b.textContent = t; X.document.querySelector('.feed').appendChild(b); };
+  const send = async () => { const t = ta.value; if (!t.trim()) return; ta.value = ''; seen.push(t); feed(t);
+    const r = await X.fetch('https://api.cohere.example/v2/chat', { method: 'POST' }); const rd = r.body.getReader(); let all = '';
+    for (;;) { const { done, value } = await rd.read(); if (done) break; all += new TextDecoder().decode(value); } };
+  btn.addEventListener('click', () => { send(); });
+  const wait = async (cond, n = 60) => { for (let i = 0; i < n && !cond(); i++) await new Promise((q) => setTimeout(q, 300)); return cond(); };
+  const tap = () => { btn.dispatchEvent(new X.PointerEvent('pointerdown', { bubbles: true })); btn.dispatchEvent(new X.PointerEvent('pointerup', { bubbles: true })); btn.click(); };
+  await X.fetch('https://api.cohere.example/v1/models?endpoint=chat');
+  L.tl.mode = 'attach'; L.tlStart();
+  await new Promise((q) => setTimeout(q, 400));
+  await X.fetch('https://api.cohere.example/v1/models?endpoint=chat');
+  await new Promise((q) => setTimeout(q, 4000));
+  const c1 = /жду твоё первое сообщение/.test(L.tl.status) && !/нет документа/.test(T.diagText());
+  console.log((c1 ? 'OK   ' : 'FAIL ') + `Cohere: GET со списком моделей (до и после «Начать») не ответ модели, петля ждёт первое сообщение: ${L.tl.status}`);
+  ta.value = 'Посчитай 1+1'; tap();
+  await wait(() => !!L.tl.pending);
+  const cap = T.CAPS.filter((c) => /v2\/chat/.test(c.url)).pop() || {};
+  const c2 = /^Ты подключена/.test(seen[0] || '') && /📊 total: 1\/1/.test(L.tl.pending || '') && /^Проверяю\./.test(cap.text || '') && !/user wants/.test(cap.text || '') && cap.finish === 'COMPLETE';
+  console.log((c2 ? 'OK   ' : 'FAIL ') + `Cohere: поток как у сайта (рассуждения, текст в index 1, [DONE]) прочитан без рассуждений, документ прогнан: ${JSON.stringify((cap.text || '').slice(0, 30))}, конец ${cap.finish}`);
+  ta.value = '📎 результат машины'; await new Promise((q) => setTimeout(q, 100));
+  tap();
+  await wait(() => L.tl.wait);
+  const c3 = seen.length === 2 && /📊 total: 1\/1/.test(seen[1] || '') && L.tl.wait;
+  console.log((c3 ? 'OK   ' : 'FAIL ') + 'результат ушёл твоим нажатием, ответ без документа — петля ждёт тебя');
+  await new Promise((q) => setTimeout(q, 3500));
+  ta.value = 'а теперь посчитай 2*2'; tap();
+  await wait(() => !!L.tl.pending);
+  const c4 = seen.length === 3 && seen[2] === 'а теперь посчитай 2*2' && /\[b\]/.test(L.tl.pending || '') && /📊 total: 1\/1/.test(L.tl.pending || '');
+  console.log((c4 ? 'OK   ' : 'FAIL ') + `твоё сообщение кнопкой, хотя сообщений человека на странице не видно: петля продолжила, второй документ прогнан (${L.tl.status})`);
+  for (let i = 0; i < 5; i++) T.L('проба повтора'); T.L('другая строка');
+  const log = T.diagText().split('\n').filter((l) => /^\d\d:\d\d:\d\d\.\d{3} /.test(l)).map((l) => l.slice(13));
+  let dup = 0; for (let i = 1; i < log.length; i++) if (log[i] === log[i - 1]) dup++;
+  const c5 = dup === 0 && log.includes('проба повтора (×5)') && log[log.length - 1] === 'другая строка';
+  console.log((c5 ? 'OK   ' : 'FAIL ') + `журнал: одинаковых строк подряд ${dup}, повторы свёрнуты в «×N» (${log.filter((l) => /×\d+\)$/.test(l)).length} строк)`);
+  L.tlStop && L.tlStop('конец теста');
+  return ok && c1 && c2 && c3 && c4 && c5;
 }
 
 // 0.5.11: машина не поднялась (Cohere: «Pyodide не поднялся: NetworkError»). В коробке понятная ошибка (что и с
@@ -1051,7 +1153,7 @@ async function lossySite(ok) {
       console.log(det.split('\n').slice(0, 3).join('\n') + '\n…');
       // --- диагностика, анализ страницы, сохранение в /home, запись изменений ---
       const diag = t.diagText();
-      const c1 = /машина на этой странице: готова/.test(diag) && /поле ввода \[общий\]: /.test(diag) && /ТВП-петля: выкл/.test(diag) && !/tos\.(lock|hb|req|res)/.test(diag);
+      const c1 = /машина Pyodide на этой странице: готова/.test(diag) && /поле ввода \[общий\]: /.test(diag) && /ТВП-петля: выкл/.test(diag) && !/tos\.(lock|hb|req|res)/.test(diag);
       console.log((c1 ? 'OK   ' : 'FAIL ') + 'диагностика: машина этой страницы готова, поле ввода, петля; следов канала между вкладками нет'); ok = ok && c1;
       const page = await t.pageText();
       const c2 = /документ 2:/.test(page) && /отправка == Copy: да/.test(page) && /область чата:/.test(page);
@@ -1098,6 +1200,8 @@ async function lossySite(ok) {
       ok = (await gradioStreams(ok));
       ok = (await cohere(ok));
       ok = (await bootFail(ok));
+      ok = (await cohereLoop(ok));
+      ok = (await sitePerms(ok));
       console.log(ok ? 'E2E OK' : 'E2E FAIL');
       process.exit(ok ? 0 : 1);
     }
