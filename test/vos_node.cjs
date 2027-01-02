@@ -105,6 +105,8 @@ if (!isMainThread) {
     t('async !def и await: ' + (s2.summary || s2.error).split('\n')[0], s2.k === 'done' && /2\/2/.test(s2.summary));
     const s2b = await call({ k: 'tvp', doc: '!def async nap()\n    import asyncio\n    await asyncio.sleep(0.05)\n!table: a\n| 1 | `!?await nap() is None` |\n' });
     t('настоящий await (asyncio.sleep, tos4: документ под asyncio.run): ' + (s2b.summary || s2b.error).split('\n')[0], s2b.k === 'done' && /total: 1\/1/.test(s2b.summary));
+    const s2c = await call({ k: 'tvp', doc: '!def nap()\n    import asyncio\n    await asyncio.sleep(0.01)\n!table: a\n| 1 | `!?nap() is None` |\n' });
+    t('await в !def без async: сбой документа с подсказкой, а не исключение: ' + (s2c.summary || s2c.error).split('\n')[0], s2c.k === 'done' && /SyntaxError: 'await' outside async function в !def nap\(\)/.test(s2c.summary) && /для await пиши !def async/.test(s2c.summary));
     const s3 = await call({ k: 'tvp', doc: '!init: fresh=False\n!table: j\n| 1 | `!?journal.setdefault("n", 0) >= 0` |\n' });
     const s4 = await call({ k: 'cell', code: '_tvp_persist' });
     t('после таймаута ядро живо, журнал между прогонами: ' + s4.value, s3.k === 'done' && s4.k === 'done' && /'n': 0/.test(s4.value || ''));

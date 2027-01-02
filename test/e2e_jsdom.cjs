@@ -976,6 +976,7 @@ async function cohereLoop(ok) {
 // 0.6.1: HuggingChat (chat-ui, huggingface.co/chat). Поток и разметка — наши, по коду chat-ui d5bc26d
 // (conversationRequest.ts, consumeMessageUpdates.ts, mergeFinalAnswer.ts, ChatMessage.svelte) и отчёту Владимира с айфона.
 async function huggingChat(ok) {
+  let huggingLoopOk = false;
   const N = '\0', J = (evs) => evs.map((e) => JSON.stringify(e) + '\n');
   const tok = (s, n) => { const o = []; for (let i = 0; i < s.length; i += n) o.push({ type: 'stream', token: s.slice(i, i + n).padEnd(16, N) }); return o; };
   // документ модели: README в тройных кавычках с пустыми строками и ``` внутри, поэтому внешний блок — ````
@@ -1076,7 +1077,54 @@ async function huggingChat(ok) {
   for (let i = 0; i < 80 && !L.tl.pending; i++) await new Promise((q) => setTimeout(q, 250));
   const c9 = /📊 total: 2\/2/.test(L.tl.pending || '');
   console.log((c9 ? 'OK   ' : 'FAIL ') + `HuggingChat, подставка: документ из потока прогнан (2/2): ${L.tl.status} ${JSON.stringify((L.tl.pending || '').slice(0, 300))}`);
-  return ok && all && fa && d1 && d2 && c9;
+  // 0.6.2: порядок запросов HuggingChat при отправке (по page.svelte и messageUpdates.ts chat-ui): аналитика
+  // plausible.io/api/event («ok»), создание чата POST /conversation (JSON без текста), потом поток /conversation/<id>
+  // (здесь он приходит через 2,5 с, когда служебные уже кончились), после ответа — GET /api/v2/conversations.
+  {
+    const Y = tab('hcloop', 'https://hchat.example/chat/', '<!doctype html><body><main></main><textarea placeholder="Ask anything" role="combobox"></textarea><button type="submit" aria-label="Send message">➤</button></body>');
+    Y.__TAMPEROS_TEST__ = true; Y.TextDecoder = TextDecoder;
+    const awaitDoc = '```\n!def nap()\n    import asyncio\n    await asyncio.sleep(0.01)\n    return 1\n!table: a\n| 1 | `!?nap() == 1` |\n```';
+    const bodies = { plain: streams.plain, awaitdef: J([...tok('Проверяю:\n' + awaitDoc, 7), { type: 'finalAnswer', text: 'Проверяю:\n' + awaitDoc, interrupted: false }]) };
+    let cur = 'plain'; const log = [];
+    Y.fetch = async (url, o) => {
+      const m = ((o && o.method) || 'GET').toUpperCase(); log.push(m + ' ' + url);
+      if (/plausible/.test(url)) return new Response('ok', { status: 202, headers: { 'content-type': 'text/plain' } });
+      if (/\/chat\/conversation$/.test(url)) return new Response('{"conversationId":"c1"}', { status: 200, headers: { 'content-type': 'application/json' } });
+      if (/\/api\/v2\/conversations/.test(url)) return new Response('{"conversations":[{"id":"c1","title":"Тест"}],"hasMore":false}', { status: 200, headers: { 'content-type': 'application/json' } });
+      await new Promise((q) => setTimeout(q, 2500));
+      const b = new TextEncoder().encode(bodies[cur].join(''));
+      const body = new ReadableStream({ async start(ctl) { for (let i = 0; i < b.length; i += 97) { ctl.enqueue(b.slice(i, i + 97)); await new Promise((q) => setTimeout(q, 1)); } ctl.close(); } });
+      return new Response(body, { status: 200, headers: { 'content-type': 'application/jsonl' } });
+    };
+    runUserscript(Y, USER);
+    const YL = Y.__tamperos_tl, yta = Y.document.querySelector('textarea'), ysb = Y.document.querySelector('button[type=submit]');
+    const drain = async (p) => { const r = await p; const rd = r.body.getReader(); while (!(await rd.read()).done); };
+    ysb.addEventListener('click', () => {
+      const t = yta.value; yta.value = ''; Y.__sent = (Y.__sent || []).concat([t]);
+      drain(Y.fetch('https://plausible.io/api/event', { method: 'POST' }));
+      drain(Y.fetch('https://hchat.example/chat/conversation', { method: 'POST' })).then(() => drain(Y.fetch('https://hchat.example/chat/conversation/c1', { method: 'POST' })))
+        .then(() => drain(Y.fetch('https://hchat.example/chat/api/v2/conversations')));
+    });
+    YL.tl.mode = 'attach'; YL.tlStart();
+    yta.value = 'Проверь README'; ysb.click();
+    for (let i = 0; i < 80 && !YL.tl.pending; i++) await new Promise((q) => setTimeout(q, 250));
+    const e1 = /📊 total: 2\/2/.test(YL.tl.pending || '');
+    console.log((e1 ? 'OK   ' : 'FAIL ') + `HuggingChat: аналитика и создание чата кончились раньше потока — ответ всё равно из потока (2/2): ${YL.tl.status}`);
+    await new Promise((q) => setTimeout(q, 400));
+    const YT = Y.__tamperos, chat = YT.CAPS.filter((c) => /conversation\/c1$/.test(c.url)).pop();
+    const kinds = YT.CAPS.map((c) => `${c.method} ${c.url.replace(/^https:\/\/[^/]+/, '')} → ${c.format}`);
+    await YL.tlTakeLast();
+    const e2 = !!chat && YL.tl.lastCap === chat.id;
+    console.log((e2 ? 'OK   ' : 'FAIL ') + `HuggingChat: «взять последний ответ» берёт поток модели, а не список чатов после него (поток #${chat && chat.id}, взят #${YL.tl.lastCap}); пойманы: ${kinds.join('; ')}`);
+    for (let i = 0; i < 40 && YL.tl.busy; i++) await new Promise((q) => setTimeout(q, 250));
+    cur = 'awaitdef'; yta.value = '📎 результат машины'; ysb.click();
+    const before = YL.tl.pending;
+    for (let i = 0; i < 80 && (!YL.tl.pending || YL.tl.pending === before || !/await/.test(YL.tl.pending)); i++) await new Promise((q) => setTimeout(q, 250));
+    const e3 = /💥 документ не выполнен: SyntaxError: 'await' outside async function/.test(YL.tl.pending || '') && /для await пиши !def async/.test(YL.tl.pending || '') && YL.tl.on;
+    console.log((e3 ? 'OK   ' : 'FAIL ') + `await в !def без async: ошибка уходит модели с подсказкой, петля не встала: ${YL.tl.status} ${JSON.stringify((YL.tl.pending || '').slice(0, 200))}`);
+    huggingLoopOk = e1 && e2 && e3;
+  }
+  return ok && all && fa && d1 && d2 && c9 && huggingLoopOk;
 }
 
 async function bootFail(ok) {

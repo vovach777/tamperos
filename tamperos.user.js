@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ТамперОС
 // @namespace    tamperos
-// @version      0.6.1
+// @version      0.6.2
 // @description  Харнесс в браузере (tos4): своя машина vos.js (sh, tcc, CPython в WebAssembly) прямо на странице чата; находит ТВП в ответах, гоняет и петлёй отдаёт результат модели.
 // @match        *://*/*
 // @noframes
@@ -2348,7 +2348,7 @@ sh("ls -l")</textarea><button class="vpr">выполнить в Python</button><
       if (!sess) { const all = (await sAll()).sort((a, b) => (a.started < b.started ? 1 : -1)); if (all[0]) { sess = all[0]; tl.goal = sess.goal || tl.goal; } }
       if (sess) tl.total = Math.max(tl.total || 0, sess.steps || 0);
       tlFresh(); tl.userH = userH();
-      const done = CAPS.filter((c) => c.done && (c.status || 200) < 400 && (c.text || '').trim());
+      const done = CAPS.filter((c) => c.done && (c.status || 200) < 400 && (c.text || '').trim() && !c.service && answerish(c));   // не аналитика и не списки чатов
       const c = done[done.length - 1];
       if (c) { tl.lastCap = c.id; tl.sentAt = Date.now(); sLog('note', {text: 'петля подхвачена с последнего ответа (поток #' + c.id + ')'}); return tlStep(c.text, `поток #${c.id}`); }
       const el = lastOfSel(SELX.assistant);
@@ -2373,7 +2373,24 @@ sh("ls -l")</textarea><button class="vpr">выполнить в Python</button><
     // Из законченных берём тот, где больше текста (рядом бывают служебные запросы: заголовок чата, счётчики).
     // Ответ модели — не обычный GET: список моделей, счётчики, куки-баннеры приходят GET-ом. GET-поток (EventSource,
     // text/event-stream как очередь Gradio, ndjson) — ответ может быть.
-    const answerish = (c) => (c.method || 'GET').toUpperCase() !== 'GET' || c.kind === 'eventsource' || /event-stream|ndjson|x-stream/i.test(c.ct || '');
+    // 0.6.2 (HuggingChat): после твоей отправки сайт шлёт и служебные POST — аналитику (plausible.io/api/event: «ok»),
+    // создание чата и «стоп» (JSON без текста ответа). Они кончаются раньше, чем придёт поток модели, и петля брала
+    // их за ответ («нет документа ТВП»). Ответ — только поток (event-stream, ndjson, jsonl, EventSource) или
+    // не-GET, в котором есть текст ответа; аналитика и JSON без текста ответа — нет.
+    const TELEMETRY = /^(?:[^/]*\.)?(plausible\.io|google-analytics\.com|analytics\.google\.com|googletagmanager\.com|doubleclick\.net|sentry\.io|segment\.(io|com)|mixpanel\.com|amplitude\.com|hotjar\.(com|io)|clarity\.ms|posthog\.com|mc\.yandex\.(ru|com)|datadoghq\.(com|eu))$/i;
+    const TELEMETRY_PATH = /\/(api\/event|collect|telemetry|beacon|rum)(\/|$)/i;
+    const isTelemetry = (url) => { try { const x = new URL(url, location.href); return TELEMETRY.test(x.hostname) || TELEMETRY_PATH.test(x.pathname); } catch (_) { return false; } };
+    const streamish = (c) => c.kind === 'eventsource' || /event-stream|ndjson|jsonl|x-stream/i.test(c.ct || '');
+    function answerish(c) {
+      if (isTelemetry(c.url)) return false;
+      if (streamish(c)) return true;
+      if ((c.method || 'GET').toUpperCase() === 'GET') return false;
+      if (!c.done) return true;                                   // не-GET ещё идёт: решим по содержимому, когда кончится
+      const a = assemble(c);
+      if (a.format !== 'сырой текст') return true;               // JSON/SSE/ndjson с текстом ответа
+      const t = (a.text || '').trim();
+      return !!t && !/^[\[{]/.test(t) && !/^<(!doctype|html)/i.test(t);   // JSON без текста ответа и HTML — не ответ
+    }
     function tlStreams() { return CAPS.filter((c) => c.id > tl.lastCap && c.t0 + 1000 >= tl.sentAt && !c.service && answerish(c)); }   // служебные потоки очереди — не ответ
     function tlStreamReply() {
       const cs = tlStreams();
