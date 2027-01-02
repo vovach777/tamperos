@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ТамперОС
 // @namespace    tamperos
-// @version      0.5.9
+// @version      0.5.10
 // @description  Харнесс в браузере: своя машина (Pyodide) прямо на странице чата; находит ТВП в ответах, гоняет и петлёй отдаёт результат модели.
 // @match        *://*/*
 // @noframes
@@ -68,7 +68,7 @@
   let capHook = null;   // мост подписывается: новый кусок / поток закончился → окно и hx, без опроса
   function finishCap(c, err) {
     c.done = true; c.error = err ? String(err) : null; c.ms = Date.now() - c.t0;
-    const a = assemble(c); c.format = a.format; c.text = a.text; c.finish = a.finish || null;
+    const a = assemble(c); c.format = a.format; c.text = a.text; c.finish = a.finish || null; c.siteError = a.siteError || null; c.service = !!a.service;
     L(`поток #${c.id} ${c.kind} ${c.method} ${shortUrl(c.url)}: ${c.status} ${c.ct || '?'}, ${c.chunks.length} кусков, ${c.bytes} байт, ${c.ms} мс, формат ${c.format}, текст ${c.text.length} симв.${c.finish ? ', конец: ' + c.finish : ''}${c.error ? ', ошибка ' + c.error : ''}`);
     if (capHook) try { capHook(c, true); } catch (_) {}
   }
@@ -101,10 +101,70 @@
     if (c._an === c.chunks.length && c._ac) return c._ac;
     c._an = c.chunks.length; return (c._ac = assemble0(c));
   }
+  // ---- Gradio (Hugging Face Spaces): очередь gradio_api/queue/data, события {msg, event_id, output:{data}} ----
+  // process_generating несёт либо весь вывод, либо разности [[действие, путь, значение], …] к прошлому выводу
+  // (протоколы sse_v2.1/sse_v3, как apply_diff в клиенте Gradio). Ответ — последний полный текст, не склейка.
+  const GR_MSG = /^(estimation|send_hash|send_data|process_starts|process_generating|process_completed|heartbeat|close_stream|log|progress|unexpected_error|server_stopped|queue_full)$/;
+  const grIsOps = (v) => Array.isArray(v) && v.length > 0 && v.every((op) => Array.isArray(op) && typeof op[0] === 'string' && Array.isArray(op[1]));
+  function grEdit(target, path, act, val) {
+    if (!path.length) { if (act === 'replace') return val; if (act === 'append') return (target == null ? '' : target) + val; return target; }
+    let cur = target;
+    for (let i = 0; i < path.length - 1; i++) cur = cur[path[i]];
+    const k = path[path.length - 1];
+    if (act === 'replace') cur[k] = val;
+    else if (act === 'append') cur[k] = (cur[k] == null ? '' : cur[k]) + val;
+    else if (act === 'add') { if (Array.isArray(cur)) cur.splice(Number(k), 0, val); else cur[k] = val; }
+    else if (act === 'delete') { if (Array.isArray(cur)) cur.splice(Number(k), 1); else delete cur[k]; }
+    return target;
+  }
+  function grText(v) {                  // одно выходное значение → текст ответа модели
+    if (typeof v === 'string') return v;
+    if (Array.isArray(v)) {             // чатбот: [[человек, модель], …] или [{role, content}, …]
+      for (let i = v.length - 1; i >= 0; i--) {
+        const m = v[i];
+        if (Array.isArray(m) && typeof m[1] === 'string') return m[1];
+        if (m && m.role === 'assistant') return typeof m.content === 'string' ? m.content : Array.isArray(m.content) ? m.content.map((x) => (x && (x.text || x.content)) || '').join('') : '';
+      }
+      return null;
+    }
+    if (v && typeof v === 'object' && 'value' in v) return grText(v.value);
+    return null;
+  }
+  // рассуждения модели <think>…</think> — не ответ: ни в документы ТВП, ни в «ответ модели»; незакрытый <think> — до конца
+  const noThink = (t) => t.replace(/<think>[\s\S]*?<\/think>\s*/g, '').replace(/<think>[\s\S]*$/, '').replace(/^\s+/, '');
+  function grAssemble(data) {
+    const ev = new Map(); let last = null, err = null, gens = 0, done = false, svc = 0;
+    for (const d of data) {
+      let o; try { o = JSON.parse(d); } catch (_) { continue; }
+      if (!o || typeof o.msg !== 'string') continue;
+      const id = o.event_id || '_';
+      if (o.msg === 'process_generating' || o.msg === 'process_completed') {
+        const out = o.output || {};
+        if (o.msg === 'process_completed') done = true;
+        if (o.success === false || out.error) { err = String(out.error || 'success: false'); last = id; continue; }
+        if (!Array.isArray(out.data)) continue;
+        const cur = ev.get(id);
+        if (!cur) ev.set(id, JSON.parse(JSON.stringify(out.data)));
+        else ev.set(id, out.data.map((v, i) => (grIsOps(v) ? v.reduce((t, op) => grEdit(t, op[1], op[0], op[2]), cur[i])
+          : Array.isArray(v) && !v.length && cur[i] !== undefined && o.msg === 'process_generating' ? cur[i] : JSON.parse(JSON.stringify(v)))));
+        gens++; last = id;
+      } else if (o.msg === 'unexpected_error') { err = String(o.message || 'unexpected_error'); last = id; }
+      else svc++;
+    }
+    const outs = last != null ? ev.get(last) : null;
+    let full = '';
+    if (outs) for (const v of outs) { const t = grText(v); if (typeof t === 'string' && t.length > full.length) full = t; }
+    const text = noThink(full);
+    const m = /^\s*(Error:[^\n]*)/.exec(text);
+    const siteError = err || (m && text.trim().length < 400 ? m[1].trim() : null);
+    return {format: `gradio (${gens} выводов${done ? ', завершён' : ''}${svc ? ', служебных ' + svc : ''}${full.length !== text.length ? ', рассуждения убраны' : ''})`,
+      text: siteError ? '' : text, siteError, service: !outs && !err};
+  }
   function assemble0(c) {
     const raw = c.chunks.map((x) => x.text).join('');
     const lines = raw.split(/\r?\n/);
     const data = lines.filter((l) => l.startsWith('data:')).map((l) => l.slice(5).replace(/^ /, ''));
+    if (data.some((d) => /^\{\s*"msg"\s*:/.test(d) && (() => { try { return GR_MSG.test(JSON.parse(d).msg); } catch (_) { return false; } })())) return grAssemble(data);
     let finish = null;
     const fromJson = (arr) => {
       let out = '', hits = 0, plain = 0;
@@ -566,14 +626,18 @@
     const isOurs = (el) => !!(el.closest && el.closest('.tos-box'));
     const codeOf = (pre) => pre.querySelector('code') || pre;
 
+    // Черновики из рассуждений модели (блок «thinking»/«reasoning» у сайта, как .thinking-container у MiniCPM5 на Gradio):
+    // не документы, их не ищем и не гоняем. Настоящий документ — в самом ответе.
+    const THINK_SEL = '.thinking-container, .thinking-block, [class*="thinking" i], [class*="reasoning" i], [data-testid*="thinking" i], [data-testid*="reasoning" i], details.think, .think';
+    const inThink = (el) => !!(el.closest && el.closest(THINK_SEL));
     function markers() {
       const out = [];
       for (const t of document.querySelectorAll('table')) {
-        if (isOurs(t)) continue;
+        if (isOurs(t) || inThink(t)) continue;
         if ([...t.querySelectorAll('code')].some((c) => c.textContent.trim().startsWith('!'))) out.push({el: t, raw: false});
       }
       for (const p of document.querySelectorAll('pre')) {
-        if (isOurs(p) || p.closest('table')) continue;
+        if (isOurs(p) || p.closest('table') || inThink(p)) continue;
         if (RAW_SLOT.test(codeOf(p).textContent)) out.push({el: p, raw: true});
       }
       out.sort((a, b) => (a.el.compareDocumentPosition(b.el) & Node.DOCUMENT_POSITION_FOLLOWING) ? -1 : 1);
@@ -784,6 +848,7 @@
         `машина на этой странице: ${K.state} · режим ${K.w ? kMode() : (isolated() ? 'будет прерывание шага' : 'будет таймаут = перезапуск')}${K.info.version ? ' · Pyodide ' + K.info.version : ''}${K.boots ? ' · запусков ' + K.boots : ''}${K.err ? ' · последняя ошибка: ' + K.err : ''}`,
         `авто-прогон здесь: ${isAuto() ? 'вкл' : 'выкл'}`,
         `перехват: ${capRe ? 'шаблон ' + capRe : 'авто'}; потоков поймано ${CAPS.length}${CAPS.length ? ': ' + CAPS.map((c) => `#${c.id} ${shortUrl(c.url)} ${c.done ? c.bytes + ' байт' : 'идёт'}`).join(', ') : ''}`,
+        ...capSamples(),
         keys ? `ключи хранилища: ${keys.join(', ')}` : '',
         ...inputsText(),
         `ТВП-петля: ${tl.on ? 'вкл' : 'выкл'}, режим ${tl.mode === 'attach' ? 'подставка' : 'петля'}, ${tl.pending ? 'результат ждёт отправки, ' : ''}${tl.send ? `авто ${tl.steps}/${TLC.max}, на цель ${tl.goalSteps || 0}/${TLC.goalMax}` : 'ручная отправка'}, шагов всего ${tl.total || 0}, ${tl.status}`,
@@ -808,7 +873,8 @@
     // Путь в DOM, как в диагностике hx: элемент и его предки снизу вверх, с id/class/role/aria-label/data-*.
     const cut = (x, n) => (x.length > n ? x.slice(0, n) + ' …[' + x.length + ']' : x);
     function attrs(e, re) {
-      return Array.from(e.attributes).filter((a) => re.test(a.name)).map((a) => `[${a.name}="${cut(a.value, 100)}"]`).join('');
+      // значения вроде data-props на huggingface.co несут csrfToken: такие атрибуты в отчёт не идут
+      return Array.from(e.attributes).filter((a) => re.test(a.name) && !/props|token|csrf|session|auth|secret|key/i.test(a.name)).map((a) => `[${a.name}="${cut(a.value, 100)}"]`).join('');
     }
     function hxPath(el) {
       const out = [];
@@ -864,6 +930,13 @@
     const vis = (el) => (typeof el.innerText === 'string' ? el.innerText : el.textContent);  // innerText = как видит глаз
     async function pageText() {
       const out = [`ТамперОС ${VERSION} анализ страницы · ${new Date().toISOString()} · ${location.origin + location.pathname}`, ...inputsText()];
+      // чат во встроенном окне (Spaces на huggingface.co): скрипт в iframe не заходит (@noframes), адрес — без query
+      for (const f of Array.from(document.querySelectorAll('iframe')).filter((x) => !isOurs(x))) {
+        const r = f.getBoundingClientRect();
+        if (r.width * r.height < innerWidth * innerHeight * 0.25) continue;
+        let u = ''; try { const x = new URL(f.src, location.href); if (/^https?:$/.test(x.protocol)) u = x.origin + x.pathname; } catch (_) {}
+        if (u) out.push(`чат во встроенном окне (iframe), открой его адрес отдельно: ${u}`);
+      }
       const all = (sel) => Array.from(document.querySelectorAll(sel)).filter((e) => !isOurs(e));
       out.push(`на странице: <pre> ${all('pre').length}, <table> ${all('table').length}, <code> ${all('code').length}`);
       const ms = markers(), cs = clusters();
@@ -953,6 +1026,24 @@
         }
       });
       return out.join('\n');
+    }
+    // Поток, из которого текст не вынут (незнакомый формат): первые и последние события data: по 200 симв.,
+    // чтобы следующий формат был виден сразу по присланной диагностике.
+    function capSamples() {
+      const out = [];
+      for (const c of CAPS.slice(-6)) {
+        if (!c.done) continue;
+        if (c.siteError) { out.push(`  #${c.id} ${c.format || ''}: ошибка сайта: ${cut(c.siteError, 200)}`); continue; }
+        if ((c.text || '').trim() || c.service) continue;
+        const raw = c.chunks.map((x) => x.text).join('');
+        let ev = raw.split(/\r?\n/).filter((l) => l.startsWith('data:')).map((l) => l.slice(5).trim()).filter(Boolean);
+        if (!ev.length) ev = raw.split(/\r?\n/).filter((l) => l.trim());
+        const sh = (x) => cut(x.replace(/\s+/g, ' '), 200);
+        out.push(`  #${c.id} формат ${c.format || '?'}: текст не вынут; событий ${ev.length}`);
+        ev.slice(0, 3).forEach((x, i) => out.push(`    первое ${i + 1}: ${sh(x)}`));
+        if (ev.length > 3) ev.slice(Math.max(3, ev.length - 3)).forEach((x, i, a) => out.push(`    с конца ${a.length - i}: ${sh(x)}`));
+      }
+      return out;
     }
     // ---------- буфер обмена ----------
     // Браузер (Safari особенно) пишет в буфер только внутри нажатия; после await или из меню Tampermonkey нажатия
@@ -1342,7 +1433,7 @@
     const SELX_GEN = {
       input: 'textarea, [contenteditable="true"]',
       send: '',                                       // общее правило — эвристика sendBtn() возле поля ввода
-      assistant: '.msg-assistant, [data-message-author-role="assistant"], [data-role="assistant"], [data-testid*="assistant"], .message.assistant, .assistant-message',
+      assistant: '.msg-assistant, [data-message-author-role="assistant"], [data-role="assistant"], [data-testid*="assistant"], .message.assistant, .assistant-message, .bot-message .content-container',
       user: '.msg-user, [data-message-author-role="user"], [data-role="user"], [data-testid*="user-message"], .message.user, .user-message',
       stop: 'button[aria-label*="Stop" i], button[data-testid*="stop" i], button[title*="Stop" i], button[aria-label*="Стоп" i], button[title*="Стоп" i]',
       cont: '',                                       // общее правило — кнопка «Продолжить/Continue» в последнем ответе модели
@@ -2115,7 +2206,7 @@ sh("ls -l")</textarea><button class="vpr">выполнить в Python vos.js</b
     }
     // Поток ответа на наше сообщение: все потоки, начатые после отправки. Пока хоть один идёт — ждём конца.
     // Из законченных берём тот, где больше текста (рядом бывают служебные запросы: заголовок чата, счётчики).
-    function tlStreams() { return CAPS.filter((c) => c.id > tl.lastCap && c.t0 + 1000 >= tl.sentAt); }
+    function tlStreams() { return CAPS.filter((c) => c.id > tl.lastCap && c.t0 + 1000 >= tl.sentAt && !c.service); }   // служебные потоки очереди — не ответ
     function tlStreamReply() {
       const cs = tlStreams();
       if (!cs.length || cs.some((c) => !c.done)) return null;
@@ -2145,6 +2236,8 @@ sh("ls -l")</textarea><button class="vpr">выполнить в Python vos.js</b
       const cs = tlStreams();
       const live = cs.find((c) => !c.done);
       if (live) { tlSay(`жду конца ответа: поток #${live.id} идёт, ${assemble(live).text.length} симв.`); return; }
+      const se = cs.find((x) => x.done && x.siteError);
+      if (se && !tlStreamReply()) { tl.lastCap = Math.max(...cs.map((x) => x.id)); sLog('note', {text: `сайт ответил ошибкой вместо ответа модели (поток #${se.id}): ${se.siteError}`}); tlDone(`⚠ ошибка сайта вместо ответа модели: ${cut(se.siteError, 160)} — документ не жду`); return; }
       const c = tlStreamReply();
       if (c) { tl.lastCap = Math.max(...cs.map((x) => x.id)); return tlReply(c.text, `поток #${c.id}`, c); }
       const bad = cs.find((x) => (x.status || 0) >= 400);

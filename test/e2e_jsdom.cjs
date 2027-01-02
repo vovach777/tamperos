@@ -520,6 +520,90 @@ async function oxEmpty(ok) {
   return ok && c1 && c2;
 }
 
+// 0.5.10: Gradio (Spaces на Hugging Face, второй стенд Владимира — MiniCPM5). Потоки gradio_api/queue/data записаны
+// по формату клиента Gradio (наши, не с живого сайта): полный текст на каждом шаге, разности, чатбот, <think>, ошибки.
+async function gradioStreams(ok) {
+  const sse = (evs) => evs.map((e) => 'data: ' + JSON.stringify(e) + '\n\n');
+  const G = (id, msg, data, extra) => Object.assign({ msg, event_id: id, output: { data, is_generating: msg === 'process_generating' }, success: true }, extra || {});
+  const doc = '```tvp\n!table: g\n| 1 | `!?2 + 2 == 4` |\n```';
+  const streams = {
+    full: sse([{ msg: 'estimation', event_id: 'a', rank: 0 }, { msg: 'process_starts', event_id: 'a' }, G('a', 'process_generating', ['<think>считаю']), G('a', 'process_generating', ['<think>считаю</think>Вот: ' + doc.slice(0, 20)]),
+      G('a', 'process_generating', ['<think>считаю</think>Вот: ' + doc]), G('a', 'process_completed', ['<think>считаю</think>Вот: ' + doc]), { msg: 'heartbeat' }, { msg: 'close_stream' }]),
+    diff: sse([{ msg: 'process_starts', event_id: 'b' }, G('b', 'process_generating', ['<think>x']), G('b', 'process_generating', [[['append', [], '</think>При']]]),
+      G('b', 'process_generating', [[['append', [], 'вет']]]), G('b', 'process_generating', [[]]), G('b', 'process_completed', [[['append', [], '!']]])]),
+    diffFull: sse([G('c', 'process_generating', ['Ра']), G('c', 'process_generating', [[['append', [], 'з']]]), G('c', 'process_completed', ['Раз два'])]),
+    chatbot: sse([G('d', 'process_generating', [[{ role: 'user', content: 'hi' }, { role: 'assistant', content: '' }]]),
+      G('d', 'process_generating', [[['append', [1, 'content'], 'Hel']]]), G('d', 'process_generating', [[['append', [1, 'content'], 'lo']]]),
+      G('d', 'process_completed', [[{ role: 'user', content: 'hi' }, { role: 'assistant', content: 'Hello' }]])]),
+    error: sse([G('e', 'process_generating', ['Error: Upstream API returned HTTP 400.']), G('e', 'process_completed', ['Error: Upstream API returned HTTP 400.'])]),
+    fail: sse([{ msg: 'process_completed', event_id: 'f', success: false, output: { error: 'GPU quota exceeded' } }]),
+    service: sse([{ msg: 'heartbeat' }, { msg: 'heartbeat' }]),
+    unknown: sse([1, 2, 3, 4, 5, 6, 7].map((i) => ({ kind: 'part', seq: i, payload: 'x'.repeat(300) }))),
+    openai: ['data: ' + JSON.stringify({ choices: [{ delta: { content: 'При' } }] }) + '\n\n', 'data: ' + JSON.stringify({ choices: [{ delta: { content: 'вет' } }] }) + '\n\ndata: [DONE]\n\n'],
+  };
+  const X = tab('grad', 'https://grad.example/', '<!doctype html><body><div id="chat-container"></div><div class="empty-input-box"><textarea id="user-input"></textarea><button id="send-btn" class="send-btn">➤</button></div></body>');
+  X.__TAMPEROS_TEST__ = true; X.TextDecoder = TextDecoder;
+  let next = 'full';
+  X.fetch = async () => {
+    const parts = streams[next]; const enc = new TextEncoder();
+    const body = new ReadableStream({ async start(ctl) { for (const p of parts) { const b = enc.encode(p); ctl.enqueue(b.slice(0, 7)); await new Promise((q) => setTimeout(q, 2)); ctl.enqueue(b.slice(7)); } ctl.close(); } });
+    return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  };
+  runUserscript(X, USER);
+  const T = X.__tamperos;
+  const run = async (name) => { next = name; const r = await X.fetch('/gradio_api/queue/data?session_hash=x'); const rd = r.body.getReader(); while (!(await rd.read()).done); await new Promise((q) => setTimeout(q, 50)); return T.CAPS[T.CAPS.length - 1]; };
+  const res = {};
+  for (const k of Object.keys(streams)) { const c = await run(k); res[k] = { text: c.text, siteError: c.siteError, service: c.service, format: c.format }; }
+  const checks = [
+    ['полный текст на каждом шаге: последний полный, рассуждения убраны', res.full.text === 'Вот: ' + doc && !res.full.siteError],
+    ['разности append: «Привет!», пустая разность не стирает', res.diff.text === 'Привет!'],
+    ['разности, потом полный вывод в конце: берётся полный', res.diffFull.text === 'Раз два'],
+    ['чатбот [{role, content}] с разностями по пути [1, content]', res.chatbot.text === 'Hello'],
+    ['«Error: …» вместо ответа — ошибка сайта, текста ответа нет', res.error.siteError === 'Error: Upstream API returned HTTP 400.' && res.error.text === ''],
+    ['success: false — ошибка сайта', res.fail.siteError === 'GPU quota exceeded'],
+    ['только heartbeat — служебный поток, не ответ', res.service.service === true && res.service.text === ''],
+    ['старый формат OpenAI SSE не сломан', res.openai.text === 'Привет' && !res.openai.service],
+  ];
+  const dg = T.diagText();
+  checks.push(['диагностика: у потока без текста первые и последние события data: (по 200 симв.), у ошибки сайта — её текст',
+    /формат sse \(7 data:, json 0, текст 0\): текст не вынут; событий 7/.test(dg) && /первое 1: \{"kind":"part","seq":1/.test(dg) && /с конца 1: \{"kind":"part","seq":7/.test(dg) && !/x{201}/.test(dg) && /ошибка сайта: Error: Upstream API returned HTTP 400/.test(dg)]);
+  let all = true;
+  for (const [n, c] of checks) { console.log((c ? 'OK   ' : 'FAIL ') + 'Gradio: ' + n); all = all && c; }
+  if (!all) console.log('    ' + JSON.stringify(res) + '\n' + dg.split('\n').filter((x) => /^  /.test(x)).join('\n'));
+  // петля в «подставке»: ответ Gradio с документом прогоняется, ошибка сайта — в окно, документ не ждём
+  const L = X.__tamperos_tl, ta = X.document.getElementById('user-input'), sb = X.document.getElementById('send-btn');
+  sb.addEventListener('click', () => { const t = ta.value; ta.value = ''; X.__sent = (X.__sent || []).concat([t]); X.fetch('/gradio_api/queue/data').then(async (r) => { const rd = r.body.getReader(); while (!(await rd.read()).done); }); });
+  L.tl.mode = 'attach'; L.tlStart();
+  next = 'full'; ta.value = 'Проверь 2+2'; sb.click();
+  for (let i = 0; i < 60 && !L.tl.pending; i++) await new Promise((q) => setTimeout(q, 250));
+  const c9 = /📊 total: 1\/1/.test(L.tl.pending || '') && /^Ты подключена/.test((X.__sent || [])[0] || '');
+  console.log((c9 ? 'OK   ' : 'FAIL ') + `Gradio, подставка: документ из ответа (после </think>) прогнан: ${L.tl.status}`);
+  next = 'error'; ta.value = '📎 результат машины'; sb.click();
+  for (let i = 0; i < 40 && !/ошибка сайта/.test(L.tl.status); i++) await new Promise((q) => setTimeout(q, 250));
+  const c10 = /ошибка сайта вместо ответа модели: Error: Upstream API returned HTTP 400/.test(L.tl.status) && !L.tl.pending;
+  console.log((c10 ? 'OK   ' : 'FAIL ') + `Gradio: ошибка сайта в окне, документ не ждём: ${L.tl.status}`);
+  // отчёт: чат во встроенном окне — адрес без query; data-props в отчёт не идёт
+  const H = tab('hfpage', 'https://hf.example/spaces/x', '<!doctype html><body><div class="SVELTE_HYDRATER" data-props="{&quot;csrfToken&quot;:&quot;SECRET123&quot;}" data-target="SpaceApp"><iframe src="https://x-demo.hf.example/?__theme=light&token=zzz" style="width:100vw;height:100vh"></iframe></div></body>');
+  H.__TAMPEROS_TEST__ = true; H.innerWidth = 1000; H.innerHeight = 800;
+  runUserscript(H, USER);
+  const fr = H.document.querySelector('iframe'); fr.getBoundingClientRect = () => ({ width: 1000, height: 800, top: 0, left: 0, right: 1000, bottom: 800 });
+  const rep = await H.__tamperos.pageText();
+  const c11 = /чат во встроенном окне \(iframe\), открой его адрес отдельно: https:\/\/x-demo\.hf\.example\/$/m.test(rep) && !/SECRET123|csrfToken|__theme|token=zzz/.test(rep);
+  console.log((c11 ? 'OK   ' : 'FAIL ') + 'отчёт: строка про iframe с адресом без query, data-props (csrfToken) в отчёт не попал' + (c11 ? '' : '\n' + rep.split('\n').slice(0, 14).join('\n')));
+  // разметка ответа MiniCPM5 (по отчёту Владимира 2027-01-02): черновики документа в .thinking-container не документы
+  const D = '!def f():\n    return 4\n!table: t\n| что | слот |\n|---|---|\n| 1 | `!f()` |';
+  const M = tab('think', 'https://think.example/', '<!doctype html><body><main id="chat-messages"><div id="chat-container"><div class="bot-message message-bubble">' +
+    '<div class="thinking-container"><div class="thinking-block"><p>черновик</p><table><thead><tr><th>что</th><th>слот</th></tr></thead><tbody><tr><td>OS</td><td><code>!get_os()</code></td></tr></tbody></table>' +
+    '<number><pre><code>' + D.replace(/</g, '&lt;') + '</code></pre></number></div></div>' +
+    '<div class="content-container"><p>Проверяю</p><pre><code>' + D.replace(/</g, '&lt;') + '</code></pre></div></div></div></main><textarea id="user-input"></textarea><button id="send-btn" class="send-btn">➤</button></body>');
+  M.__TAMPEROS_TEST__ = true;
+  runUserscript(M, USER);
+  const ms = M.__tamperos.markers(), prep = await M.__tamperos.pageText();
+  const c12 = ms.length === 1 && !!ms[0].el.closest('.content-container') && /документов: 1/.test(prep) && /сообщения модели \[общий\]: найдено 1/.test(M.__tamperos_tl.inputsText().join('\n'));
+  console.log((c12 ? 'OK   ' : 'FAIL ') + `рассуждения модели: черновики в .thinking-container не документы (маркеров ${ms.length}), сообщение модели = .bot-message .content-container`);
+  return ok && all && c9 && c10 && c11 && c12;
+}
+
 async function tvpFinal(ok) {
   const X = tab('tlfin', 'https://tlfin.example/chat', '<!doctype html><body><div class="msgs"></div><form><textarea id="in"></textarea><button type="submit" aria-label="Send">→</button></form></body>');
   X.__TAMPEROS_TEST__ = true; X.TextDecoder = TextDecoder;
@@ -926,6 +1010,7 @@ async function lossySite(ok) {
       ok = (await winGeom(ok));
       ok = (await repTab(ok));
       ok = (await oxEmpty(ok));
+      ok = (await gradioStreams(ok));
       console.log(ok ? 'E2E OK' : 'E2E FAIL');
       process.exit(ok ? 0 : 1);
     }
