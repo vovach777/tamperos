@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ТамперОС
 // @namespace    tamperos
-// @version      0.6.0
+// @version      0.6.1
 // @description  Харнесс в браузере (tos4): своя машина vos.js (sh, tcc, CPython в WebAssembly) прямо на странице чата; находит ТВП в ответах, гоняет и петлёй отдаёт результат модели.
 // @match        *://*/*
 // @noframes
@@ -171,10 +171,59 @@
     return {format: `gradio (${gens} выводов${done ? ', завершён' : ''}${svc ? ', служебных ' + svc : ''}${full.length !== text.length ? ', рассуждения убраны' : ''})`,
       text: siteError ? '' : text, siteError, service: !outs && !err};
   }
+  // ---- HuggingChat (chat-ui, huggingface.co/chat): POST /conversation/<id>, application/jsonl, по событию на строку ----
+  // {type:'stream', token} — кусок ответа, добит до 16 знаков нулями (\0) против подслушки по длине пакета;
+  // {type:'reasoning', subtype:'stream', token} — рассуждения, не ответ; {type:'finalAnswer', text, interrupted} — итог;
+  // status/title/tool/… — служебные. После finalAnswer сервер шлёт 4096 пробелов. Как клиент chat-ui
+  // (consumeMessageUpdates + mergeFinalAnswerContent, d5bc26d): без инструментов итог — text finalAnswer; с
+  // инструментами — поток до них плюс итог, если итог его не повторяет; прерванный — его text, если он начало потока.
+  // Нет finalAnswer (поток оборван) — сумма кусков потока.
+  const CU_TYPES = /^(status|title|tool|stream|file|finalAnswer|reasoning|routerMetadata|elicitation|plan|budget|turnState|harnessEvent|notice|queuedInput|review)$/;
+  function cuEvents(lines, url) {
+    const ev = []; let json = 0;
+    for (const l of lines) {
+      if (!/^\s*\{/.test(l)) continue;
+      let o; try { o = JSON.parse(l); } catch (_) { continue; }   // последняя строка может быть ещё не дописана
+      json++;
+      if (o && typeof o.type === 'string' && CU_TYPES.test(o.type)) ev.push(o);
+    }
+    return ev.length && ev.length === json && ev.some((o) => (o.type === 'stream' && typeof o.token === 'string') || (o.type === 'finalAnswer' && typeof o.text === 'string')) ? ev
+      : ev.length && ev.length === json && /\/conversation\//.test(url || '') && ev.every((o) => o.type === 'status' || o.type === 'title' || o.type === 'reasoning') && ev.some((o) => o.type === 'status') ? ev : null;
+  }
+  function cuMerge(existing, finalText, hadTools, interrupted) {   // mergeFinalAnswerContent из chat-ui
+    if (interrupted) { if (!existing) return finalText; if (finalText && existing.startsWith(finalText)) return finalText; return existing; }
+    if (hadTools) {
+      const ex = existing.replace(/\s+$/, ''), fp = finalText.replace(/^\s+/, '');
+      const already = !!finalText && (existing.endsWith(finalText) || (fp.length > 0 && ex.endsWith(fp)));
+      if (existing.length > 0) {
+        if (already) return existing;
+        if (finalText && (finalText.startsWith(existing) || (ex.length > 0 && fp.startsWith(ex)))) return finalText;
+        return existing + (!/\n\n$/.test(existing) && !/^\n/.test(finalText) ? '\n\n' : '') + finalText;
+      }
+      return finalText;
+    }
+    return finalText;
+  }
+  function cuAssemble(ev) {
+    let content = '', streamed = '', tools = false, fin = 0, interrupted = false, reas = 0, err = null;
+    for (const o of ev) {
+      if (o.type === 'stream' && typeof o.token === 'string') { const t = o.token.replace(/\0/g, ''); content += t; streamed += t; }
+      else if (o.type === 'finalAnswer') { fin++; interrupted = o.interrupted === true; content = cuMerge(content, typeof o.text === 'string' ? o.text : '', tools, interrupted); }
+      else if (o.type === 'tool') tools = true;
+      else if (o.type === 'reasoning') reas++;
+      else if (o.type === 'status' && o.status === 'error') err = String(o.message || 'error') + (o.statusCode ? ' (' + o.statusCode + ')' : '');
+    }
+    const text = noThink(content);
+    const answer = fin || streamed.length > 0;
+    return {format: `huggingchat (${ev.length} событий${fin ? ', finalAnswer' + (interrupted ? ' прерван' : '') : streamed ? ', без finalAnswer: сумма потока' : ''}${reas ? ', рассуждений ' + reas + ' убрано' : ''}${tools ? ', инструменты' : ''})`,
+      text: err && !text.trim() ? '' : text, siteError: err && !text.trim() ? err : null, service: !answer && !err};
+  }
   function assemble0(c) {
     const raw = c.chunks.map((x) => x.text).join('');
     const lines = raw.split(/\r?\n/);
     const data = lines.filter((l) => l.startsWith('data:')).map((l) => l.slice(5).replace(/^ /, ''));
+    if (!data.length) { const ev = cuEvents(lines, c.url); if (ev) return cuAssemble(ev); }
+    if (!data.length && /jsonl/i.test(c.ct || '') && lines.length === 1 && raw.trim() && ((r) => r.startsWith('{"type":"') || '{"type":"'.startsWith(r))(raw.trimStart())) return {format: 'huggingchat (первая строка ещё идёт)', text: '', service: true};
     if (data.some((d) => /^\{\s*"msg"\s*:/.test(d) && (() => { try { return GR_MSG.test(JSON.parse(d).msg); } catch (_) { return false; } })())) return grAssemble(data);
     let finish = null;
     const fromJson = (arr) => {
@@ -661,7 +710,8 @@ self.onmessage = async (e) => {
 
     // Черновики из рассуждений модели (блок «thinking»/«reasoning» у сайта, как .thinking-container у MiniCPM5 на Gradio):
     // не документы, их не ищем и не гоняем. Настоящий документ — в самом ответе.
-    const THINK_SEL = '.thinking-container, .thinking-block, [class*="thinking" i], [class*="reasoning" i], [data-testid*="thinking" i], [data-testid*="reasoning" i], [data-component*="reasoning" i], [data-component*="thinking" i], details.think, .think';
+    // HuggingChat (chat-ui): рассуждения, инструменты и прочие служебные блоки ответа помечены data-exclude-from-copy.
+    const THINK_SEL = '.thinking-container, .thinking-block, [class*="thinking" i], [class*="reasoning" i], [data-testid*="thinking" i], [data-testid*="reasoning" i], [data-component*="reasoning" i], [data-component*="thinking" i], details.think, .think, [data-exclude-from-copy]';
     const inThink = (el) => !!(el.closest && el.closest(THINK_SEL));
     // Документы из сообщений человека не документы модели (на Cohere он вставил стартовый промпт руками, и пример
     // из промпта приняли за документ): их не ищем и не гоняем.
@@ -757,7 +807,7 @@ self.onmessage = async (e) => {
       (function walk(node) {
         for (const ch of node.childNodes) {
           if (ch.nodeType === 3) { cur += ch.textContent; continue; }
-          if (ch.nodeType !== 1 || SKIP.test(ch.tagName) || isOurs(ch)) continue;
+          if (ch.nodeType !== 1 || SKIP.test(ch.tagName) || isOurs(ch) || ch.hasAttribute('data-exclude-from-copy')) continue;   // HuggingChat: Thinking и служебное — не текст ответа
           const tag = ch.tagName;
           if (tag === 'PRE') { flush(); lines.push(...codeOf(ch).textContent.replace(/\n$/, '').split('\n')); continue; }
           if (tag === 'TABLE') {
@@ -787,9 +837,22 @@ self.onmessage = async (e) => {
       const w = words(seen).slice(0, 600); if (!w.length) return 0;
       const bag = new Set(words(src)); return w.filter((x) => bag.has(x)).length / w.length;
     }
+    // Блоки кода из markdown по правилам CommonMark: открывает строка из 3+ ``` (или ~~~) с отступом до 3 пробелов,
+    // закрывает только строка из не меньшего числа тех же знаков без ничего после. ``` внутри строки и ```python
+    // внутри блока (README в тройных кавычках) блок не рвут; блок из ```` можно закрыть лишь ````. Незакрытый — до конца.
     function fences(md) {
-      const out = []; const re = /```[^\n]*\n([\s\S]*?)(?:```|$)/g; let m;
-      while ((m = re.exec(md))) out.push(m[1].replace(/\n$/, ''));
+      const out = [], lines = String(md).split('\n'); let open = null;
+      for (const l of lines) {
+        if (!open) {
+          const m = /^( {0,3})(`{3,}|~{3,})([^\n]*)$/.exec(l);
+          if (m && !(m[2][0] === '`' && m[3].includes('`'))) open = {ind: m[1].length, ch: m[2][0], n: m[2].length, body: []};
+          continue;
+        }
+        const c = /^ {0,3}(`{3,}|~{3,})[ \t\r]*$/.exec(l);
+        if (c && c[1][0] === open.ch && c[1].length >= open.n) { out.push(open.body.join('\n')); open = null; continue; }
+        open.body.push(open.ind ? l.replace(new RegExp('^ {0,' + open.ind + '}'), '') : l);
+      }
+      if (open) out.push(open.body.join('\n').replace(/\n$/, ''));
       return out;
     }
     // Какой поток принадлежит ответу (решение Владимира: если поток пойман, документ ВСЕГДА из потока).
@@ -1504,8 +1567,8 @@ self.onmessage = async (e) => {
     const SELX_GEN = {
       input: 'textarea, [contenteditable="true"]',
       send: '',                                       // общее правило — эвристика sendBtn() возле поля ввода
-      assistant: '.msg-assistant, [data-message-author-role="assistant"], [data-role="assistant"], [data-testid*="assistant"], .message.assistant, .assistant-message, .bot-message .content-container, [data-component="MessageRow"]:has([data-component="Reasoning"]) [data-component="Message"] [data-component="Markdown"], [data-component="MessageRow"]:has(.icon-redo) [data-component="Message"] [data-component="Markdown"]',
-      user: '.msg-user, [data-message-author-role="user"], [data-role="user"], [data-testid*="user-message"], .message.user, .user-message, [data-component="MessageRow"] [data-component="MessageBody"]',
+      assistant: '.msg-assistant, [data-message-author-role="assistant"], [data-message-role="assistant"], [data-role="assistant"], [data-testid*="assistant"], .message.assistant, .assistant-message, .bot-message .content-container, [data-component="MessageRow"]:has([data-component="Reasoning"]) [data-component="Message"] [data-component="Markdown"], [data-component="MessageRow"]:has(.icon-redo) [data-component="Message"] [data-component="Markdown"]',
+      user: '.msg-user, [data-message-author-role="user"], [data-message-type="user"], [data-role="user"], [data-testid*="user-message"], .message.user, .user-message, [data-component="MessageRow"] [data-component="MessageBody"]',
       stop: 'button[aria-label*="Stop" i], button[data-testid*="stop" i], button[title*="Stop" i], button[aria-label*="Стоп" i], button[title*="Стоп" i]',
       cont: '',                                       // общее правило — кнопка «Продолжить/Continue» в последнем ответе модели
     };
@@ -2621,6 +2684,6 @@ sh("ls -l")</textarea><button class="vpr">выполнить в Python</button><
     if (window.__TAMPEROS_TEST__) window.__tamperos_s = {sAll, sMd, getSess: () => sess};
     if (window.__TAMPEROS_TEST__) window.__tamperos_tl = {tl, TLC, tlTakeLast, tlStart, tlStop, tlGoOn, TL_PROMPT, inputsText, sel, selSrc, inputBox, sendBtn, tlPutPending, tlArm};
     if (window.__TAMPEROS_TEST__) window.__tamperos_hx = {state: () => ({hxLoop, hxBusy, hxStatus, hxLastObs, hx}), hxNew, hxStep, setLoop: (v) => { hxLoop = v; }};
-    if (window.__TAMPEROS_TEST__) window.__tamperos = {L, serialize, clusters, rootOf, markers, diagText, pageText, streamText, showPanel, startRec, stopRec, CAPS, pick, renderWin, toggleWin, getWin: () => win, wstate: () => wstate};
+    if (window.__TAMPEROS_TEST__) window.__tamperos = {L, fences, assemble, serialize, clusters, rootOf, markers, diagText, pageText, streamText, showPanel, startRec, stopRec, CAPS, pick, renderWin, toggleWin, getWin: () => win, wstate: () => wstate};
   }
 })();

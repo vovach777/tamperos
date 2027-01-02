@@ -973,6 +973,112 @@ async function cohereLoop(ok) {
 
 // 0.5.11: машина не поднялась (Cohere: «Pyodide не поднялся: NetworkError»). В коробке понятная ошибка (что и с
 // какого хоста, CSP или сеть) и «копировать всё» есть и тут: ошибка, источник, документ. Буфер сначала отказывает.
+// 0.6.1: HuggingChat (chat-ui, huggingface.co/chat). Поток и разметка — наши, по коду chat-ui d5bc26d
+// (conversationRequest.ts, consumeMessageUpdates.ts, mergeFinalAnswer.ts, ChatMessage.svelte) и отчёту Владимира с айфона.
+async function huggingChat(ok) {
+  const N = '\0', J = (evs) => evs.map((e) => JSON.stringify(e) + '\n');
+  const tok = (s, n) => { const o = []; for (let i = 0; i < s.length; i += n) o.push({ type: 'stream', token: s.slice(i, i + n).padEnd(16, N) }); return o; };
+  // документ модели: README в тройных кавычках с пустыми строками и ``` внутри, поэтому внешний блок — ````
+  const readme = '# Проект\n\nСборка:\n\n```bash\nmake\n```\n\nКонец.';
+  const doc = '````tvp\n!def readme()\n    return """' + readme + '"""\n!table: r\n| что | слот |\n|---|---|\n| тройные кавычки | `!?readme().count(chr(96) * 3) == 2` |\n| пустые строки | `!?readme().count("\\n\\n") == 3` |\n````';
+  const ans = 'Вот документ:\n\n' + doc + '\n\nконец';
+  const base = [{ type: 'status', status: 'started' }, { type: 'title', title: 'Тест' }, { type: 'reasoning', subtype: 'status', status: 'Thinking' },
+    { type: 'reasoning', subtype: 'stream', token: 'черновик: !def x():\n| 1 | `!?1 == 2` |' }];
+  const streams = {
+    plain: J([...base, ...tok(ans, 3), { type: 'finalAnswer', text: ans, interrupted: false }]).concat([' '.repeat(4096), JSON.stringify({ type: 'status', status: 'finished' }) + '\n']),
+    cut: J([...base, ...tok(ans.slice(0, 40), 5)]),
+    tools: J([{ type: 'status', status: 'started' }, ...tok('Смотрю в сеть.', 4), { type: 'tool', subtype: 'call', uuid: 'u', call: { name: 'web', parameters: {} } },
+      { type: 'tool', subtype: 'result', uuid: 'u', result: { status: 'success', outputs: [] } }, { type: 'finalAnswer', text: 'Итог.', interrupted: false }]).concat([' '.repeat(4096)]),
+    toolsSame: J([...tok('Всё готово.', 4), { type: 'tool', subtype: 'call', uuid: 'u', call: { name: 'x', parameters: {} } }, { type: 'finalAnswer', text: 'Всё готово.', interrupted: false }]),
+    stopped: J([...tok('Начало ответа, и дальше', 4), { type: 'finalAnswer', text: 'Начало ответа', interrupted: true }]),
+    think: J([...tok('<think>про себя</think>Ответ: 4', 4), { type: 'finalAnswer', text: '<think>про себя</think>Ответ: 4', interrupted: false }]),
+    error: J([{ type: 'status', status: 'started' }, { type: 'status', status: 'error', message: 'Model is overloaded', statusCode: 503 }]),
+    service: J([{ type: 'status', status: 'started' }, { type: 'status', status: 'keepAlive' }]),
+    ollama: J([{ model: 'm', message: { role: 'assistant', content: 'При' } }, { model: 'm', message: { role: 'assistant', content: 'вет' }, done: true, done_reason: 'stop' }]),
+    otherType: J([{ type: 'delta', text: 'Раз' }, { type: 'delta', text: ' два' }]),
+  };
+  const X = tab('hchat', 'https://hchat.example/chat/', '<!doctype html><body><main></main><textarea placeholder="Ask anything" role="combobox"></textarea><button type="submit" aria-label="Send message">➤</button></body>');
+  X.__TAMPEROS_TEST__ = true; X.TextDecoder = TextDecoder;
+  let next = 'plain', cutAt = 7;
+  X.fetch = async () => {
+    const enc = new TextEncoder(), b = enc.encode(streams[next].join(''));
+    const body = new ReadableStream({ async start(ctl) { for (let i = 0; i < b.length; i += cutAt) { ctl.enqueue(b.slice(i, i + cutAt)); if (i % (cutAt * 40) === 0) await new Promise((q) => setTimeout(q, 0)); } ctl.close(); } });
+    return new Response(body, { status: 200, headers: { 'content-type': 'application/jsonl' } });
+  };
+  runUserscript(X, USER);
+  const T = X.__tamperos;
+  const run = async (name, url) => { next = name; const r = await X.fetch(url || 'https://hchat.example/chat/conversation/abc', { method: 'POST' }); const rd = r.body.getReader(); while (!(await rd.read()).done); await new Promise((q) => setTimeout(q, 30)); return T.CAPS[T.CAPS.length - 1]; };
+  const res = {};
+  for (const k of Object.keys(streams)) { const c = await run(k, k === 'ollama' || k === 'otherType' ? 'https://api.example/api/chat' : null); res[k] = { text: c.text, siteError: c.siteError, service: c.service, format: c.format }; }
+  const checks = [
+    ['ответ один раз, без рассуждений и без \\0 (finalAnswer)', res.plain.text === ans && /^huggingchat/.test(res.plain.format)],
+    ['поток оборван без finalAnswer: сумма кусков потока', res.cut.text === ans.slice(0, 40)],
+    ['с инструментами: текст до них и итог, через пустую строку', res.tools.text === 'Смотрю в сеть.\n\nИтог.'],
+    ['с инструментами итог повторяет поток: один раз', res.toolsSame.text === 'Всё готово.'],
+    ['остановлен кнопкой: текст до точки остановки', res.stopped.text === 'Начало ответа'],
+    ['<think> внутри ответа убран', res.think.text === 'Ответ: 4'],
+    ['status error — ошибка сайта, текста нет', res.error.siteError === 'Model is overloaded (503)' && res.error.text === ''],
+    ['только status — служебный поток', res.service.service === true && res.service.text === ''],
+    ['ollama ndjson как раньше', res.ollama.text === 'Привет' && /^ndjson/.test(res.ollama.format)],
+    ['чужой JSON с type — не HuggingChat, читается как раньше', res.otherType.text === 'Раз два' && /^ndjson/.test(res.otherType.format)],
+  ];
+  // резы потока в любом месте: по одному байту, по 2, 3, 5, 16, 1000
+  const sizes = [1, 2, 3, 5, 16, 1000], bad = [];
+  for (const s of sizes) { cutAt = s; const c = await run('plain'); if (c.text !== ans) bad.push(s); }
+  cutAt = 7;
+  checks.push([`резы по ${sizes.join(', ')} байт (UTF-8 посреди буквы, JSON посреди строки): ответ тот же`, !bad.length]);
+  // каждое место одного реза, на сборке напрямую: середина ответа даёт начало ответа, целый поток — весь ответ
+  const full = streams.plain.join(''), enc = new TextEncoder(), B = enc.encode(full);
+  let cutBad = 0, prefBad = 0, n = 0;
+  const lenNoPad = enc.encode(streams.plain.slice(0, -2).join('')).length;
+  for (let k = 1; k < lenNoPad; k++) {
+    const d = new TextDecoder(), a = d.decode(B.slice(0, k), { stream: true }), b = d.decode(B.slice(k), { stream: true }) + d.decode();
+    const c1 = { kind: 'fetch', url: 'https://h/chat/conversation/x', method: 'POST', chunks: [{ text: a }], ct: 'application/jsonl' };
+    const r1 = T.assemble(c1), r2 = T.assemble({ ...c1, chunks: [{ text: a }, { text: b }] });
+    if (r2.text !== ans) cutBad++;
+    if (!ans.startsWith(r1.text)) prefBad++;
+    n++;
+  }
+  checks.push([`один рез в каждом из ${n} мест: целое — ответ (ошибок ${cutBad}), половина — начало ответа (ошибок ${prefBad})`, !cutBad && !prefBad]);
+  let all = true;
+  for (const [nm, c] of checks) { console.log((c ? 'OK   ' : 'FAIL ') + 'HuggingChat: ' + nm); all = all && c; }
+  if (!all) console.log('    ' + JSON.stringify(res, null, 0).slice(0, 3000) + ' bad=' + bad);
+  // ```: блоки кода по CommonMark
+  const F = T.fences;
+  const fz = [
+    ['``` внутри строки не закрывает', F('```\na = "```"\nb\n```'), ['a = "```"\nb']],
+    ['```python внутри блока не закрывает, голая ``` — закрывает', F('```\nx\n```python\ny\n```\nпосле'), ['x\n```python\ny']],
+    ['```` закрывается только ````', F('````\n```\nz\n```\n````'), ['```\nz\n```']],
+    ['два блока и незакрытый до конца', F('```a\n1\n```\nтекст\n~~~\n2\n~~~\n```\n3\n'), ['1', '2', '3']],
+    ['отступ открытия снимается с тела', F('1. пункт\n   ```\n   !table: t\n   | 1 |\n   ```'), ['!table: t\n| 1 |']],
+    ['\\r\\n строки', F('```\r\nq\r\n```\r\n'), ['q\r']],
+  ];
+  let fa = true;
+  for (const [nm, got, want] of fz) { const c = JSON.stringify(got) === JSON.stringify(want); fa = fa && c; console.log((c ? 'OK   ' : 'FAIL ') + 'fences: ' + nm + (c ? '' : ' → ' + JSON.stringify(got))); }
+  // разметка HuggingChat по отчёту с айфона: сообщения, Thinking не текст ответа и не документ, «стоп»
+  const H = tab('hcdom', 'https://hchat.example/chat/conversation/abc', '<!doctype html><body><div>' +
+    '<div data-message-type="user" class="group"><p>Пример: <code>| 1 | `!?1 == 1` |</code></p><table><tbody><tr><td>x</td><td><code>!ex()</code></td></tr></tbody></table></div>' +
+    '<div data-message-id="m1" data-message-role="assistant" role="presentation"><div><div><div data-exclude-from-copy class="mb-2"><button>Thinking</button><div>черновик<table><tbody><tr><td>y</td><td><code>!draft()</code></td></tr></tbody></table></div></div>' +
+    '<div class="prose"><p>Готово</p><table><tbody><tr><td>z</td><td><code>!?2 + 2 == 4</code></td></tr></tbody></table></div></div></div></div>' +
+    '</div><textarea placeholder="Ask anything" role="combobox"></textarea><button aria-label="Stop generating">■</button><button type="submit" aria-label="Send message">➤</button></body>');
+  H.__TAMPEROS_TEST__ = true; runUserscript(H, USER);
+  const HT = H.__tamperos, HL = H.__tamperos_tl, it = HL.inputsText().join('\n'), ms = HT.markers();
+  const asst = H.document.querySelector('[data-message-role="assistant"]'), ser = HT.serialize(asst);
+  const d1 = /сообщения модели \[общий\]: найдено 1/.test(it) && /сообщения человека \[общий\]: найдено 1/.test(it) && /кнопка «стоп» генерации \[общий\]: найдено 1/.test(it);
+  const d2 = ms.length === 1 && !!ms[0].el.closest('.prose') && !/Thinking|черновик|draft/.test(ser) && /Готово/.test(ser);
+  console.log((d1 ? 'OK   ' : 'FAIL ') + 'HuggingChat: сообщения модели и человека, кнопка «Stop generating» найдены' + (d1 ? '' : '\n' + it));
+  console.log((d2 ? 'OK   ' : 'FAIL ') + `HuggingChat: Thinking не текст ответа и не документ, пример человека не документ (маркеров ${ms.length}): ${JSON.stringify(ser)}`);
+  // подставка: ответ HuggingChat с документом (README с ``` и пустыми строками в кавычках) прогнан машиной
+  const L = X.__tamperos_tl, ta = X.document.querySelector('textarea'), sb = X.document.querySelector('button[type=submit]');
+  sb.addEventListener('click', () => { const t = ta.value; ta.value = ''; X.__sent = (X.__sent || []).concat([t]); run('plain'); });
+  L.tl.mode = 'attach'; L.tlStart();
+  ta.value = 'Проверь README'; sb.click();
+  for (let i = 0; i < 80 && !L.tl.pending; i++) await new Promise((q) => setTimeout(q, 250));
+  const c9 = /📊 total: 2\/2/.test(L.tl.pending || '');
+  console.log((c9 ? 'OK   ' : 'FAIL ') + `HuggingChat, подставка: документ из потока прогнан (2/2): ${L.tl.status} ${JSON.stringify((L.tl.pending || '').slice(0, 300))}`);
+  return ok && all && fa && d1 && d2 && c9;
+}
+
 async function bootFail(ok) {
   const P = tab('bootfail', 'https://bootfail.example/', '<!doctype html><body><pre><code>!table: t\n| 1 | `!?1 == 1` |</code></pre></body>');
   P.__TAMPEROS_TEST__ = true; P.__failBoot = true;
@@ -1201,6 +1307,7 @@ async function lossySite(ok) {
       ok = (await sitePerms(ok));
       ok = (await attachUnknownBtn(ok));
       ok = (await otherCopy(ok));
+      ok = (await huggingChat(ok));
       console.log(ok ? 'E2E OK' : 'E2E FAIL');
       process.exit(ok ? 0 : 1);
     }
