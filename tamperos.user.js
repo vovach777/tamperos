@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ТамперОС
 // @namespace    tamperos
-// @version      0.5.8
+// @version      0.5.9
 // @description  Харнесс в браузере: своя машина (Pyodide) прямо на странице чата; находит ТВП в ответах, гоняет и петлёй отдаёт результат модели.
 // @match        *://*/*
 // @noframes
@@ -792,9 +792,9 @@
     }
     // Поле ввода и кнопка «отправить», как их нашёл мост (подсветка: меню «ТамперОС: показать поле ввода и кнопку»).
     function inputsText() {
-      const el = inputBox(), b = el && sendBtn(el);
+      const el = inputBox(), b = el && sendBtn(el, true);
       return [`поле ввода [${selSrc('input')}]: ${el ? hxPath(el) : 'НЕ НАЙДЕНО (ищу ' + sel('input') + ')'}`,
-        `кнопка «отправить» [${selSrc('send')}]: ${b ? hxPath(b) + `  «${label(b).slice(0, 40)}»` : el ? 'не найдена — отправка нажатием Enter в поле' : '—'}`,
+        `кнопка «отправить» [${selSrc('send')}]: ${b ? hxPath(b) + `  «${label(b).slice(0, 40)}»` + (b.disabled ? ' (сейчас неактивна)' : '') : el ? 'не найдена — отправка нажатием Enter в поле' : '—'}`,
         ...['assistant', 'user', 'stop', 'cont'].map((k) => `${SEL_NAMES[k]} [${selSrc(k)}]: найдено ${qsa(sel(k)).length}${badSel(sel(k)) ? ' — НЕВЕРНЫЙ СЕЛЕКТОР' : ''}${selSite[k] ? ' · ' + selSite[k] : ''}`)];
     }
     function showInputs() {
@@ -863,7 +863,7 @@
     }
     const vis = (el) => (typeof el.innerText === 'string' ? el.innerText : el.textContent);  // innerText = как видит глаз
     async function pageText() {
-      const out = [`ТамперОС анализ страницы · ${new Date().toISOString()} · ${location.origin + location.pathname}`];
+      const out = [`ТамперОС ${VERSION} анализ страницы · ${new Date().toISOString()} · ${location.origin + location.pathname}`, ...inputsText()];
       const all = (sel) => Array.from(document.querySelectorAll(sel)).filter((e) => !isOurs(e));
       out.push(`на странице: <pre> ${all('pre').length}, <table> ${all('table').length}, <code> ${all('code').length}`);
       const ms = markers(), cs = clusters();
@@ -889,9 +889,13 @@
       out.push('', 'запросы страницы (пути, без query): ' + Array.from(new Set((typeof performance.getEntriesByType === 'function' ? performance.getEntriesByType('resource') : [])
         .filter((r) => /fetch|xmlhttp|eventsource|other/.test(r.initiatorType))
         .map((r) => { try { const u = new URL(r.name); return u.host + u.pathname.replace(/[\w-]{20,}/g, '…'); } catch (_) { return '?'; } }))).slice(-15).join(', '));
-      // область чата: самая большая прокручиваемая, деревом с короткими текстами (как в hx)
-      const chat = all('*').filter((e) => e.scrollHeight > e.clientHeight + 4 && /auto|scroll/.test(getComputedStyle(e).overflowY))
-        .sort((a, b) => b.clientWidth * b.clientHeight - a.clientWidth * a.clientHeight)[0] || document.querySelector('main') || document.body;
+      // область чата: самая большая прокручиваемая, деревом с короткими текстами (как в hx). Поля ввода не в счёт: на пустом
+      // чате прокручиваемым оказывается только textarea. Тогда — контейнер чата вокруг поля ввода.
+      const field = (e) => /^(TEXTAREA|INPUT|SELECT)$/.test(e.tagName) || e.isContentEditable;
+      const ib = inputBox();
+      const chat = all('*').filter((e) => !field(e) && e.scrollHeight > e.clientHeight + 4 && /auto|scroll/.test(getComputedStyle(e).overflowY))
+        .sort((a, b) => b.clientWidth * b.clientHeight - a.clientWidth * a.clientHeight)[0] ||
+        (ib && ib.closest('main, [class*="chat"], [id*="chat"], #root, #app')) || document.querySelector('main') || document.body;
       out.push('', 'область чата: ' + hxPath(chat));
       let left = 260;
       const tree = (e, d) => {
@@ -1377,12 +1381,16 @@
       return el;
     }
     const readInput = () => { const el = inputBox(); return el ? (el.tagName === 'TEXTAREA' ? el.value : vis(el)) : ''; };
-    function sendBtn(el) {
-      if (sel('send')) { const b = qsa(sel('send')).filter((x) => !x.disabled); return b.length ? b[b.length - 1] : null; }
+    // any — и неактивную (для отчёта: на пустом поле сайт держит кнопку выключенной)
+    function sendBtn(el, any) {
+      if (sel('send')) { const b = qsa(sel('send')).filter((x) => any || !x.disabled); return b.length ? b[b.length - 1] : null; }
       const root = el.closest('form') || el.parentElement && el.parentElement.parentElement || document;
-      const btns = Array.from(root.querySelectorAll('button')).filter((b) => !b.disabled && !isOurs(b));
+      const btns = Array.from(root.querySelectorAll('button')).filter((b) => (any || !b.disabled) && !isOurs(b));
       const name = (b) => (b.getAttribute('aria-label') || '') + ' ' + (b.title || '');
-      return btns.find((b) => /send|submit|отправ/i.test(name(b))) || btns.filter((b) => b.type === 'submit' && !/attach|upload|file|image/i.test(name(b))).pop() || null;
+      const cls = (b) => String(b.className && b.className.baseVal !== undefined ? b.className.baseVal : b.className || '') + ' ' + (b.getAttribute('data-testid') || '') + ' ' + (b.id || '');
+      // Кнопка без подписи, только с классом (oxalpha: button.send-btn рядом с полем, и на пустом чате тоже)
+      return btns.find((b) => /send|submit|отправ/i.test(name(b))) || btns.find((b) => /(^|[\s_-])send([\s_-]|$)|send-?btn|submit/i.test(cls(b)) && !/attach|upload|file|image/i.test(cls(b) + name(b))) ||
+        btns.filter((b) => b.type === 'submit' && !/attach|upload|file|image/i.test(name(b))).pop() || null;
     }
     function pressSend(el) {
       const btn = sendBtn(el);
@@ -1870,7 +1878,7 @@ sh("ls -l")</textarea><button class="vpr">выполнить в Python vos.js</b
         if (tl.on) { tl.wait = false; tl.seen = tl.stepped = ''; }
         if (tlPaste(text, tl.send)) { sLog('sent', {what, text}); tlSay(tl.send ? 'заготовка отправлена, жду ответ' : 'заготовка в поле ввода: отправь'); }
       };
-      sh.querySelector('span').onclick = () => { chipHide(); if (sticky && tl.pending) { tl.pending = ''; sLog('note', {text: 'результат машины снят тобой, не отправлен'}); tlSay('результат машины снят, не уйдёт'); } };
+      sh.querySelector('span').onclick = () => { chipHide(); if (sticky && tl.pending) { tl.pending = ''; markDrop(); sLog('note', {text: 'результат машины снят тобой, не отправлен'}); tlSay('результат машины снят, не уйдёт'); } };
       document.body.appendChild(host);
       chip = {host, place, sticky: !!sticky};
     }
@@ -1881,51 +1889,164 @@ sh("ls -l")</textarea><button class="vpr">выполнить в Python vos.js</b
     // или кнопка сайта), харнес перехватывает отправку и отправляет одним сообщением: [стартовый промпт, если включил
     // «Начать» и он ещё не ушёл] + [результат машины] + твой текст. Пустое поле и готовый результат: плашка «отправить
     // результат» над полем. Ничего не уходит без твоего нажатия — капче нечему срабатывать.
-    function tlArm(text, what) { tl.pending = (tl.pending ? tl.pending + '\n\n' : '') + text; tl.pendingWhat = what; tlBadge(); tlSay(`${what}: уйдёт вместе с твоим следующим сообщением`); }
+    function tlArm(text, what) { tl.pending = (tl.pending ? tl.pending + '\n\n' : '') + text; tl.pendingWhat = what; tl.markPlaced = false; markPlace(); tlBadge(); tlSay(`${what}: уйдёт вместе с твоим следующим сообщением`); }
+    // Метка в пустом поле (его мысль: «отблочить кнопку чтобы было что отправить»): сайт сам включает кнопку «отправить»,
+    // disabled руками не снимается. На касании метка меняется на полный результат, твой текст вокруг неё идёт после.
+    // Стёр метку — к этому сообщению результат не добавляется; метку вернёт плашка или следующий результат.
+    const MARK = '📎 результат машины';
+    function markPlace(force) {
+      const el = inputBox(); if (!el || !tl.pending || tl.preamble) return;
+      const v = fieldRead(el);
+      if (v.includes(MARK)) { tl.markPlaced = true; return; }
+      if (v.trim() && !force) return;                 // там твой текст без метки: результат добавится на касании
+      fieldWrite(el, v.trim() ? MARK + ' ' + v : MARK); tl.markPlaced = true;
+    }
+    function markDrop() { const el = inputBox(); if (el && fieldRead(el).includes(MARK)) fieldWrite(el, fieldRead(el).split(MARK).join('').trim()); tl.markPlaced = false; }
+    // добавить ли результат машины к этому тексту поля
+    const withResult = (user) => !!tl.pending && (user.includes(MARK) || !tl.markPlaced);
     function tlBadge() {
       if (!tl.pending && !tl.preamble) { if (chip && chip.sticky) chipHide(); return; }
-      const label = tl.preamble ? '📎 стартовый промпт уйдёт с твоим первым сообщением' : '📎 результат машины уйдёт с твоим сообщением · отправить сейчас';
-      chipShow(label, '', '', () => { if (!tl.preamble) tlSendAttached(''); }, true);
+      const label = tl.preamble ? '📎 стартовый промпт уйдёт с твоим первым сообщением' : '📎 результат машины уйдёт с твоим сообщением · положить в поле';
+      chipShow(label, '', '', () => { if (!tl.preamble) tlPutPending(); }, true);
     }
     function tlCompose(user) {
-      const parts = [];
-      if (tl.preamble) parts.push(TL_PROMPT(user.trim() || tl.goal || ''));
-      if (tl.pending) parts.push(tl.pending);
-      if (user.trim() && !tl.preamble) parts.push(user.trim());
-      return parts.join('\n\n');
+      const u = user.split(MARK).join(' ').replace(/[ \t]+\n/g, '\n').trim(), parts = [];
+      if (tl.preamble) parts.push(TL_PROMPT(u || tl.goal || ''));
+      if (withResult(user)) parts.push(tl.pending);
+      if (u && !tl.preamble) parts.push(u);
+      return eol(parts.join('\n\n'));       // textarea отдаёт \r\n и \r как \n: иначе своё не узнать в поле
     }
-    function tlSendAttached(user) {
-      const el = inputBox(); if (!el) return false;
-      const wasPre = tl.preamble, text = tlCompose(user);
-      if (!text) return false;
-      if (wasPre) { const goal = user.trim() || tl.goal || ''; tl.goal = goal; sNew(goal); }
+    const eol = (x) => x.replace(/\r\n?/g, '\n');
+    const needStage = (user) => tl.preamble ? !!user.split(MARK).join('').trim() : withResult(user);
+    // ---- отправка в «подставке» (0.5.9, мысль Владимира: «остановить отправку а шпарить поверх нее») ----
+    // Скрипт сам ничего не нажимает. На касании твоей кнопки «отправить» (pointerdown, раньше click) или на твоём Enter
+    // он дописывает в поле стартовый промпт и/или результат машины, а отправляет сайт по твоему настоящему нажатию
+    // (click с isTrusted). На экране, в запросе и в истории чата один и тот же текст; запрос к серверу не переписывается.
+    // Касание отменено (палец ушёл, click не пришёл) — в поле снова твой текст, результат ждёт дальше.
+    let stg = null, stgTimer = null, busyTapAt = 0;   // stg: {text, user, wasPre, el, h, chip}
+    const fieldRead = (el) => (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT' ? el.value : vis(el));
+    // Без focus(): на айфоне он поднял бы клавиатуру, кнопка уехала бы из-под пальца и click промахнулся бы.
+    function fieldWrite(el, text) {
+      if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
+        const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+        Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, text);
+        el.dispatchEvent(new Event('input', {bubbles: true}));
+      } else { el.textContent = text; el.dispatchEvent(new Event('input', {bubbles: true})); }
+    }
+    function stageSend(el, user, chip) {
+      const text = tlCompose(user);
+      if (!text) return null;
+      // Поле не растёт до click: высота замораживается, кнопка рядом не сдвигается (снимается после отправки или отмены).
+      const h = el.style.height, oh = el.getBoundingClientRect().height;
+      if (!chip && el.tagName === 'TEXTAREA' && oh) el.style.height = oh + 'px';
+      stg = {text, user, wasPre: tl.preamble, withRes: withResult(user), el, h, chip: !!chip, frozen: !chip && el.tagName === 'TEXTAREA' && !!oh,
+        at: Date.now(), cap: CAPS.length ? CAPS[CAPS.length - 1].id : 0};   // ответ модели — потоки после этого мгновения
+      fieldWrite(el, text);
+      // Поле может поменять значение по-своему (перевод строки, пробелы у input): своим считаем то, что оно вернуло,
+      // если это тот же текст с точностью до переводов строк. Сайт обрезал или не принял — остаётся исходный, и
+      // проверка перед click погасит нажатие.
+      const back = fieldRead(el);
+      if (back !== text && eol(back) === text) stg.text = back;
+      return stg;
+    }
+    const unfreeze = (x) => { if (x && x.frozen) x.el.style.height = x.h; };
+    function stageRevert(why, tail) {
+      const x = stg; if (!x) return; stg = null; clearTimeout(stgTimer); unfreeze(x);
+      if (fieldRead(x.el).startsWith(x.text)) fieldWrite(x.el, x.user + (tail || ''));
+      tlSay(`подставка снята (${why}): в поле снова твой текст, ${x.wasPre ? 'стартовый промпт' : 'результат машины'} ждёт`);
+    }
+    function stageCommit(how) {
+      const x = stg; if (!x) return; stg = null; clearTimeout(stgTimer);
+      setTimeout(() => unfreeze(x), 400);
+      const text = x.chip ? fieldRead(x.el) : x.text;
+      const user = (x.chip ? (text.startsWith(x.text) ? text.slice(x.text.length) : '') : x.user).split(MARK).join('');
+      const wasPre = x.wasPre;
+      if (wasPre) { const goal = x.user.trim() || tl.goal || ''; tl.goal = goal; sNew(goal); }
       if (user.trim()) { sLog('human', {text: user.trim()}); tl.humanAt = Date.now(); tl.steps = tl.goalSteps = tl.loops = 0; tl.hist = []; }
-      sLog('sent', {what: (wasPre ? 'стартовый промпт' : tl.pendingWhat || 'результат машины') + (user.trim() && !wasPre ? ' + твой текст' : ''), text});
-      tl.preamble = false; tl.pending = ''; chipHide();
+      sLog('sent', {what: (wasPre ? 'стартовый промпт' : tl.pendingWhat || 'результат машины') + (user.trim() && !wasPre ? ' + твой текст' : '') + ` (твоё нажатие: ${how})`, text});
+      tl.preamble = false; if (x.withRes) { tl.pending = ''; tl.markPlaced = false; } chipHide();
+      // метка не должна остаться в поле после отправки (сайт очищает поле сам; если нет — убираем метку)
+      setTimeout(() => { const el = inputBox(); if (el && !tl.markPlaced && fieldRead(el).includes(MARK)) { fieldWrite(el, fieldRead(el).split(MARK).join('').trim()); L('ТВП-петля: метка осталась в поле после отправки — убрана'); } }, 600);
       tl.on = true; tl.wait = false; tl.seen = tl.stepped = '';
       tlOurs.push(tlKey(text)); if (tlOurs.length > 40) tlOurs.shift();
-      setInput(text);
-      tl.sentAt = Date.now(); tl.lastCap = CAPS.length ? CAPS[CAPS.length - 1].id : 0;
-      setTimeout(() => { tl.passing = true; try { pressSend(el); } finally { tl.passing = false; } tl.userH = ''; }, 120);
-      tlSay(wasPre ? 'стартовый промпт и твоя цель отправлены, жду ответ' : 'отправлено с результатом машины, жду ответ');
+      tl.sentAt = x.at; tl.lastCap = x.cap; tl.userH = '';
+      tlSay(wasPre ? 'стартовый промпт и твоя цель ушли твоим нажатием, жду ответ' : 'результат машины ушёл с твоим сообщением, жду ответ');
+    }
+    // Плашка «положить в поле»: при пустом поле кнопка сайта бывает неактивна, поэтому результат кладётся в поле,
+    // а отправляешь ты сам кнопкой сайта. Скриптовых нажатий в «подставке» нет совсем.
+    function tlPutPending() {
+      if (stg || !tl.pending) return;
+      markPlace(true);
+      tlSay(`в поле метка «${MARK}»: нажми «отправить» сайта, результат встанет на её место (свой текст можно дописать рядом)`);
+    }
+    const atSendBtn = (e) => {
+      const el = inputBox(); if (!el) return null;
+      const b = sendBtn(el, true), t = e.target;
+      return b && t && (t === b || b.contains(t)) ? {el, b} : null;
+    };
+    // Машина ещё считает документ последнего ответа: первое нажатие гасится, второе (в течение 10 с) уходит без результата.
+    function busyStop(e) {
+      if (!(tl.on && tl.busy)) return false;
+      if (Date.now() - busyTapAt < 10000) { busyTapAt = 0; tlSay('машина ещё считала: сообщение ушло без её результата, результат придёт позже'); return false; }
+      busyTapAt = Date.now();
+      e.preventDefault(); e.stopImmediatePropagation();
+      tlSay('ещё считаю документ из ответа — нажми, когда будет готово; нажми ещё раз сейчас, чтобы отправить без результата');
+      chipShow('⏳ машина считает · нажми «отправить», когда будет готово', '', '', () => {}, true);
       return true;
     }
-    // Перехват отправки: только в режиме «подставка» и только когда есть что подставить.
-    function tlSendGate(e) {
-      if (tl.passing || tl.mode !== 'attach' || !(tl.pending || tl.preamble)) return;
-      const el = inputBox(); if (!el) return;
-      if (e.type === 'keydown') {
-        if (e.key !== 'Enter' || e.shiftKey || e.isComposing || !(e.target === el || el.contains(e.target))) return;
-      } else {
-        const b = sendBtn(el); if (!b || !(e.target === b || b.contains(e.target))) return;
-      }
-      const user = readInput();
-      if (!user.trim() && tl.preamble) return;     // стартовому промпту нужна цель: пустое не трогаем
-      e.preventDefault(); e.stopImmediatePropagation();
-      tlSendAttached(user);
+    function tlDown(e) {
+      if (tl.mode !== 'attach' || stg || !(tl.pending || tl.preamble) || tl.busy) return;
+      const x = atSendBtn(e); if (!x) return;
+      const user = fieldRead(x.el);
+      if (!needStage(user)) return;                // стартовому промпту нужна цель; метку стёр — результат ждёт
+      stageSend(x.el, user);
     }
-    document.addEventListener('keydown', tlSendGate, true);
-    document.addEventListener('click', tlSendGate, true);
+    // Метка не уходит голой: подмена не удалась — нажатие гасится.
+    function markGuard(e, el) {
+      const v = fieldRead(el);
+      if (stg ? v === stg.text : !v.includes(MARK)) return false;
+      e.preventDefault(); e.stopImmediatePropagation();
+      if (stg) stageRevert('подмена не удалась: в поле не тот текст'); 
+      tlSay(`⚠ не отправлено: в поле осталась метка «${MARK}», а подставить результат не вышло — нажми ещё раз или сотри метку`);
+      return true;
+    }
+    function tlUp(e) {
+      if (!stg || stg.chip) return;
+      clearTimeout(stgTimer);
+      if (e.type === 'pointercancel' || e.type === 'touchcancel') return stageRevert('касание отменено');
+      stgTimer = setTimeout(() => stageRevert('нажатие не дошло до кнопки'), 800);
+    }
+    function tlClick(e) {
+      if (tl.mode !== 'attach') return;
+      const x = atSendBtn(e); if (!x) return;
+      if (busyStop(e)) return;
+      if (!stg && (tl.pending || tl.preamble) && !tl.busy) {       // click без касания (мышь без pointerdown, клавиатура)
+        const user = fieldRead(x.el);
+        if (needStage(user)) stageSend(x.el, user);
+      }
+      if (markGuard(e, x.el)) return;
+      if (stg) stageCommit('кнопка');
+    }
+    function tlEnter(e) {
+      if (tl.mode !== 'attach' || e.key !== 'Enter' || e.shiftKey || e.isComposing) return;
+      const el = inputBox(); if (!el || !(e.target === el || el.contains(e.target))) return;
+      if (busyStop(e)) return;
+      if (stg && stg.chip) { const x = stg; setTimeout(() => { if (stg === x && !fieldRead(x.el).startsWith(x.text)) stageCommit('Enter'); }, 400); return; }
+      if (stg || !(tl.pending || tl.preamble)) { markGuard(e, el); return; }
+      const user = fieldRead(el);
+      if (!needStage(user)) { markGuard(e, el); return; }
+      const x = stageSend(el, user); if (!x) return;
+      if (markGuard(e, el)) return;
+      // Ушло ли: сайт после отправки очищает поле. Не ушло (на айфоне Enter — перевод строки) — вернуть твой текст.
+      const gone = () => stg === x && !fieldRead(x.el).startsWith(x.text);
+      setTimeout(() => { if (gone()) stageCommit('Enter'); }, 0);
+      setTimeout(() => { if (stg !== x) return; const v = fieldRead(x.el); if (v.startsWith(x.text)) stageRevert('Enter не отправил', v.slice(x.text.length)); else stageCommit('Enter'); }, 400);
+    }
+    document.addEventListener('pointerdown', tlDown, true);
+    document.addEventListener('pointerup', tlUp, true);
+    document.addEventListener('pointercancel', tlUp, true);
+    document.addEventListener('keydown', tlEnter, true);
+    document.addEventListener('click', tlClick, true);
     // В «подставке» любая твоя отправка — новый ход: потоки после неё — ответ модели.
     document.addEventListener('keydown', (e) => { if (tl.mode === 'attach' && tl.on && !tl.passing && e.key === 'Enter' && !e.shiftKey) { tl.sentAt = Date.now(); tl.lastCap = CAPS.length ? CAPS[CAPS.length - 1].id : 0; } }, true);
     const tlSay = (t) => { tl.status = t; L('ТВП-петля: ' + t); wantRender(); };
@@ -2292,7 +2413,7 @@ sh("ls -l")</textarea><button class="vpr">выполнить в Python vos.js</b
     // для тестов
     if (window.__TAMPEROS_TEST__) window.__tamperos_k = {K, kStart, kCall, request, MACH};
     if (window.__TAMPEROS_TEST__) window.__tamperos_s = {sAll, sMd, getSess: () => sess};
-    if (window.__TAMPEROS_TEST__) window.__tamperos_tl = {tl, TLC, tlTakeLast, tlStart, tlStop, tlGoOn, TL_PROMPT, inputsText, sel, selSrc, inputBox, sendBtn};
+    if (window.__TAMPEROS_TEST__) window.__tamperos_tl = {tl, TLC, tlTakeLast, tlStart, tlStop, tlGoOn, TL_PROMPT, inputsText, sel, selSrc, inputBox, sendBtn, tlPutPending, tlArm};
     if (window.__TAMPEROS_TEST__) window.__tamperos_hx = {state: () => ({hxLoop, hxBusy, hxStatus, hxLastObs, hx}), hxNew, hxStep, setLoop: (v) => { hxLoop = v; }};
     if (window.__TAMPEROS_TEST__) window.__tamperos = {serialize, clusters, rootOf, markers, diagText, pageText, streamText, showPanel, startRec, stopRec, CAPS, pick, renderWin, toggleWin, getWin: () => win, wstate: () => wstate};
   }

@@ -451,6 +451,8 @@ async function tvpAttach(ok) {
   const A = 'Проверяю.\n```tvp\n!table: a\n| 1 | `!?1 + 1 == 2` |\n```';
   const C = scriptedChat('tlatt', [A, 'Ну вот, поговорили.', '```tvp\n!table: b\n| 1 | `!?2 * 2 == 4` |\n```', 'DONE']);
   const { L, X, ta, seen, wait } = C;
+  // сайт отправляет по Enter сам (как oxalpha на компьютере); 0.5.9: скрипт не нажимает, только дописывает поле
+  ta.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); X.document.querySelector('form').requestSubmit(); } });
   L.tl.mode = 'attach';
   L.tlStart();
   const chip = () => { const h = X.document.querySelector('.tos-chip'); return h && h.shadowRoot && h.shadowRoot.querySelector('button'); };
@@ -462,9 +464,9 @@ async function tvpAttach(ok) {
   console.log((c1 ? 'OK   ' : 'FAIL ') + 'первое сообщение ушло одним: стартовый промпт, цель — твой текст');
   await wait(() => !!L.tl.pending);
   await new Promise((r) => setTimeout(r, 800));
-  const c2 = /📊 total: 1\/1/.test(L.tl.pending || '') && seen.length === 1 && !ta.value && /результат машины/.test(chip() ? chip().textContent : '');
-  console.log((c2 ? 'OK   ' : 'FAIL ') + `ответ с документом прогнан, результат ждёт (в чат ничего, поле пустое): ${L.tl.status}`);
-  ta.value = 'а теперь просто поговорим'; X.document.querySelector('button[type=submit]').click();
+  const c2 = /📊 total: 1\/1/.test(L.tl.pending || '') && seen.length === 1 && ta.value === '📎 результат машины' && /результат машины/.test(chip() ? chip().textContent : '');
+  console.log((c2 ? 'OK   ' : 'FAIL ') + `ответ с документом прогнан, результат ждёт (в чат ничего, в поле только метка «${ta.value}»): ${L.tl.status}`);
+  ta.value = '📎 результат машины а теперь просто поговорим'; X.document.querySelector('button[type=submit]').click();
   await wait(() => seen.length >= 2);
   const c3 = /📊 total: 1\/1/.test(seen[1] || '') && /а теперь просто поговорим$/.test(seen[1] || '') && seen[1].indexOf('📊') < seen[1].indexOf('а теперь') && !L.tl.pending;
   console.log((c3 ? 'OK   ' : 'FAIL ') + 'твоя отправка кнопкой сайта: результат машины первым, твой текст после, одним сообщением');
@@ -478,15 +480,44 @@ async function tvpAttach(ok) {
   if (!c5) X.document.querySelector('button[type=submit]').click();
   await wait(() => !!L.tl.pending);
   await new Promise((r) => setTimeout(r, 800));
-  chip() && chip().click();                  // «отправить сейчас» при пустом поле
+  chip() && chip().click();                  // «положить в поле» при пустом поле: скрипт не отправляет
+  await new Promise((r) => setTimeout(r, 300));
+  const c6a = seen.length === 3 && ta.value === '📎 результат машины';
+  console.log((c6a ? 'OK   ' : 'FAIL ') + 'пустое поле: метка в поле (кнопка сайта включится), в чат ничего не ушло');
+  X.document.querySelector('button[type=submit]').click();
   await wait(() => seen.length >= 4);
   const c6 = /\[b\]/.test(seen[3] || '') && /📊 total: 1\/1/.test(seen[3] || '') && !L.tl.pending;
-  console.log((c6 ? 'OK   ' : 'FAIL ') + 'пустое поле, плашка «отправить сейчас»: ушёл один результат машины');
+  console.log((c6 && c6a ? 'OK   ' : 'FAIL ') + 'пустое поле, плашка, потом твоя кнопка: ушёл один результат машины');
   const ses = (await X.__tamperos_s.sAll()).find((x) => x.goal === 'Посчитай 1+1');
   const kinds = ses ? ses.events.map((e) => e.kind) : [];
   const c7 = kinds.filter((k) => k === 'run').length === 2 && kinds.filter((k) => k === 'human').length >= 2;
   console.log((c7 ? 'OK   ' : 'FAIL ') + `журнал: прогонов ${kinds.filter((k) => k === 'run').length}, слов человека ${kinds.filter((k) => k === 'human').length} (${kinds.join(',')})`);
-  return ok && c0 && c1 && c2 && c3 && c4 && c6 && c7;
+  return ok && c0 && c1 && c2 && c3 && c4 && c6 && c6a && c7;
+}
+
+// 0.5.9: пустой чат oxalpha (анализ с айфона 2027-01-02): textarea в div.empty-input-box, рядом button.send-btn без подписи,
+// неактивна, пока поле пустое; Enter в поле даёт перевод строки (как на iPhone), отправка только кнопкой.
+async function oxEmpty(ok) {
+  const X = tab('oxempty', 'https://oxempty.example/chat', '<!doctype html><body><div id="root"><div class="app"><div class="chat-area"><div class="empty-state"><div class="empty-inner"><div class="empty-input-box"><textarea placeholder="Ask anything"></textarea><button class="send-btn" disabled><svg></svg></button></div></div></div></div></div></div></body>');
+  X.__TAMPEROS_TEST__ = true; X.TextDecoder = TextDecoder;
+  const seen = [];
+  runUserscript(X, USER);
+  const ta = X.document.querySelector('textarea'), sb = X.document.querySelector('.send-btn');
+  ta.addEventListener('input', () => { sb.disabled = !ta.value.trim(); });
+  sb.addEventListener('click', () => { if (sb.disabled) return; seen.push(ta.value); ta.value = ''; sb.disabled = true; });
+  const L = X.__tamperos_tl, T = X.__tamperos;
+  const page = await T.pageText();
+  const c1 = L.inputBox() === ta && L.sendBtn(ta, true) === sb && /^ТамперОС \S+ анализ страницы/.test(page) && /поле ввода \[общий\]: textarea/.test(page) &&
+    /кнопка «отправить» \[эвристика\]: button\[class="send-btn"\][\s\S]*?\(сейчас неактивна\)/.test(page) && !/область чата: textarea/.test(page);
+  console.log((c1 ? 'OK   ' : 'FAIL ') + 'пустой чат oxalpha: поле и кнопка send-btn найдены, в шапке отчёта версия, поле и кнопка, область чата не textarea:\n' +
+    page.split('\n').filter((x) => /анализ страницы|поле ввода|кнопка «отправить»|область чата/.test(x)).map((x) => '    ' + x).join('\n'));
+  L.tl.mode = 'attach'; L.tlStart();
+  ta.value = 'Посчитай 3+4'; ta.dispatchEvent(new X.Event('input', { bubbles: true }));
+  sb.click();
+  for (let i = 0; i < 20 && !seen.length; i++) await new Promise((r) => setTimeout(r, 100));
+  const c2 = seen.length === 1 && /^Ты подключена/.test(seen[0]) && /ЦЕЛЬ: Посчитай 3\+4$/.test(seen[0]);
+  console.log((c2 ? 'OK   ' : 'FAIL ') + 'подставка на пустом чате: нажатие send-btn ушло одним сообщением со стартовым промптом и целью' + (c2 ? '' : ': ' + JSON.stringify(seen.map((x) => x.slice(0, 60)))));
+  return ok && c1 && c2;
 }
 
 async function tvpFinal(ok) {
@@ -595,7 +626,7 @@ async function repTab(ok) {
   const w = R.__tamperos.getWin(), sh = w.shadowRoot, st = R.__tamperos.wstate();
   const pane = sh.querySelector('.p.rep');
   const c1 = st.tab === 'rep' && !st.hidden && !st.collapsed && w.style.display !== 'none' && pane.style.display !== 'none' &&
-    /ТамперОС анализ страницы/.test(pane.querySelector('.rt').textContent) &&
+    /ТамперОС \S+ анализ страницы/.test(pane.querySelector('.rt').textContent) &&
     sh.querySelector('.tabs button[data-t="rep"]').classList.contains('on') &&
     R.document.querySelectorAll('.tos-box').length === boxes0 + 1;
   console.log((c1 ? 'OK   ' : 'FAIL ') + `меню «анализ страницы»: спрятанное свёрнутое окно раскрылось на вкладке «отчёты», анализ внутри, отдельных окон нет (блоков ТамперОС ${R.document.querySelectorAll('.tos-box').length})`);
@@ -624,12 +655,12 @@ async function repTab(ok) {
   console.log((c6 ? 'OK   ' : 'FAIL ') + `буфер отказал (writeText ${wt}, execCommand ${ex}): «${mid}» → «${rst()}», выделено ${sel.length} симв.`);
   pane.querySelector('.rp').click();
   await new Promise((r) => setTimeout(r, 1900));
-  const c7 = /ТамперОС анализ страницы/.test(pane.querySelector('.rt').textContent) && !/скопировано в буфер$/.test(rst()) && /нажми «скопировать»/.test(rst());
+  const c7 = /ТамперОС \S+ анализ страницы/.test(pane.querySelector('.rt').textContent) && !/скопировано в буфер$/.test(rst()) && /нажми «скопировать»/.test(rst());
   console.log((c7 ? 'OK   ' : 'FAIL ') + `анализ страницы без нажатия не обещает буфер: «${rst()}»`);
   Object.defineProperty(R.navigator, 'clipboard', { configurable: true, value: { writeText: (t) => { wt++; R.__clip = t; return Promise.resolve(); } } });
   pane.querySelector('.rc').click();
   await new Promise((r) => setTimeout(r, 50));
-  const c8 = rst() === 'скопировано в буфер' && /ТамперОС анализ страницы/.test(R.__clip || '');
+  const c8 = rst() === 'скопировано в буфер' && /ТамперОС \S+ анализ страницы/.test(R.__clip || '');
   console.log((c8 ? 'OK   ' : 'FAIL ') + `writeText сработал по кнопке: «${rst()}»`);
   return ok && c1 && c2 && c3 && c4 && c5 && c6 && c7 && c8;
 }
@@ -894,6 +925,7 @@ async function lossySite(ok) {
       ok = (await siteSelectors(ok));
       ok = (await winGeom(ok));
       ok = (await repTab(ok));
+      ok = (await oxEmpty(ok));
       console.log(ok ? 'E2E OK' : 'E2E FAIL');
       process.exit(ok ? 0 : 1);
     }

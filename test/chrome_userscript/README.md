@@ -5,3 +5,4 @@ serve.cjs отдаёт страницу /csp/… с script-src без 'unsafe-ev
   node us.mjs ../../tamperos.user.js
 Проверяет: команды и python3, 13 документов ТВП, файлы после убитого воркера и после F5, две вкладки одного сайта:
 настоящий конфликт (c.txt и c.txt.conflict, что пишет окно) и слияние без конфликта.
+attach_touch.mjs (0.5.9) ещё просит react/ и react-dom/ рядом: папки umd из npm react@18 и react-dom@18.
