@@ -7,6 +7,8 @@ require('fake-indexeddb/auto');
 const pyoDir = path.dirname(require.resolve('pyodide/pyodide.js'));
 globalThis.self = globalThis;
 globalThis.importScripts = () => {
+  // сеть/CSP не пустили pyodide.js (как на Cohere 2027-01-02): importScripts бросает NetworkError
+  if (workerData.failBoot) { const e = new Error("Failed to execute 'importScripts' on 'WorkerGlobalScope': The script at 'https://cdn.jsdelivr.net/pyodide/v0.27.2/full/pyodide.js' failed to load."); e.name = 'NetworkError'; throw e; }
   const { loadPyodide } = require('pyodide');
   globalThis.loadPyodide = (o) => loadPyodide({ ...o, indexURL: pyoDir + '/' });
 };

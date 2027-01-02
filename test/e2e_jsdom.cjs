@@ -62,7 +62,7 @@ function tab(name, url, html) {
         if (this.dead) return;
         const vos = /Машина vos\.js для ТамперОС|machworker\.js — машина vos\.js/.test(src);
         this.w = vos ? new NodeWorker(path.join(here, 'vos_node.cjs'), { workerData: { dir: process.env.VOS_DIR || '/home/claude/try046/root', worker: process.env.VOS_WORKER_FILE || (/machworker\.js — машина/.test(src) ? '/home/claude/try046/root/mach/machworker.js' : '') } })
-          : new NodeWorker(path.join(here, 'node_worker_shim.cjs'), { workerData: { machineDir } });
+          : new NodeWorker(path.join(here, 'node_worker_shim.cjs'), { workerData: { machineDir, failBoot: !!w.__failBoot } });
         this.w.on('message', (d) => this.onmessage && this.onmessage({ data: d }));
         this.w.on('error', (e) => this.onerror && this.onerror(e));
         for (const [m, t] of this.q) this.w.postMessage(m, t);
@@ -604,6 +604,60 @@ async function gradioStreams(ok) {
   return ok && all && c9 && c10 && c11 && c12;
 }
 
+// 0.5.11: третий стенд Cohere Playground (отчёт Владимира 2027-01-02). Разметка и поток — наши, по его отчёту и docs.cohere.com.
+async function cohere(ok) {
+  const row = (who, inner) => `<div data-component="MessageRow" class="group flex"><div class="min-w-0 flex-1"><div data-component="MessageWrapper"><div class="flex flex-col gap-2">${inner}</div></div>` +
+    `<div class="mt-2 flex"><button><i class="icon-outline icon-new-message"></i></button><div data-component="CopyToClipboardIconButton"><button><i class="icon-copy"></i></button></div>${who === 'bot' ? '<button><i class="icon-outline icon-redo"></i></button>' : ''}<button><i class="icon-trash"></i></button></div></div></div>`;
+  const md = (t) => `<div data-component="Message"><div data-component="Markdown">${t}</div></div>`;
+  const draft = '<pre><code>!table: d\n| 1 | `!?1 == 1` |</code></pre>';
+  const example = '<table><thead><tr><th>что</th><th>слот</th></tr></thead><tbody><tr><td>вычисление</td><td><code>!two()</code></td></tr></tbody></table>';
+  // строки человека бывают двух видов: как строки модели без признаков (первые в его чате) и MessageBody справа
+  const userB = (t) => `<div data-component="MessageRow" class="bg-white"><div class="flex w-full gap-4 flex-row-reverse"><div data-component="MessageWrapper"><div data-component="MessageBody"><div>${t}</div></div></div></div></div>`;
+  const oldBot = '<div data-component="MessageRow" class="bg-gray-50"><div class="flex-row"><div data-component="MessageWrapper">' + md('<p>старый ответ без рассуждений</p><pre><code>!def x()\n    return 1\n!table: o\n| 1 | `!x()` |</code></pre>') + '</div></div></div>';
+  const html = '<!doctype html><body><main><div class="react-scroll-to-bottom">' + row('user', md('<p>Исследуй окружение</p>')) + row('user', md('<p>ПРИМЕР (рабочий):</p>' + example)) + oldBot + userB('Твой документ на JavaScript') +
+    row('bot', `<div data-component="Reasoning"><div data-component="ReadOnlyReasoning">черновик ${draft}</div></div>` + md('<p>Привет</p>')) + '</div>' +
+    '<textarea id="hidden-measure" style="display:none"></textarea><textarea placeholder="Message..." id="real"></textarea><button aria-label="Send">➤</button></main>' +
+    '<div class="grecaptcha-badge" data-style="bottomright"><div><textarea id="g-recaptcha-response-100000" name="g-recaptcha-response" class="g-recaptcha-response">TOKENSECRET</textarea></div></div></body>';
+  const X = tab('cohere', 'https://dashboard.cohere.example/playground/chat', html);
+  X.__TAMPEROS_TEST__ = true; X.TextDecoder = TextDecoder;
+  const ev = (o) => 'event: ' + o.type + '\ndata: ' + JSON.stringify(o) + '\n\n';
+  const stream = (fin) => [ev({ type: 'message-start', id: 'x', delta: { message: { role: 'assistant', content: [] } } }), ev({ type: 'content-start', index: 0, delta: { message: { content: { type: 'text', text: '' } } } }),
+    ev({ type: 'content-delta', index: 0, delta: { message: { content: { thinking: 'думаю про себя' } } } }),
+    ev({ type: 'content-delta', index: 0, delta: { message: { content: { text: 'При' } } } }), ev({ type: 'content-delta', index: 0, delta: { message: { content: { text: 'вет!' } } } }),
+    ev({ type: 'content-end', index: 0 }), ev({ type: 'message-end', delta: { finish_reason: fin, usage: { billed_units: { output_tokens: 2 } } } })];
+  let fin = 'COMPLETE';
+  X.fetch = async () => { const enc = new TextEncoder(); const parts = stream(fin);
+    const body = new ReadableStream({ async start(ctl) { for (const p of parts) { ctl.enqueue(enc.encode(p)); await new Promise((q) => setTimeout(q, 2)); } ctl.close(); } });
+    return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } }); };
+  runUserscript(X, USER);
+  const L = X.__tamperos_tl, T = X.__tamperos, real = X.document.getElementById('real'), cap = X.document.getElementById('g-recaptcha-response-100000');
+  const it = L.inputsText().join('\n'), rep = await T.pageText();
+  const c1 = L.inputBox() === real && /кандидаты в поле ввода: 3/.test(it) && /✗ textarea\[id="g-recaptcha-response-100000"\].*— служебное поле капчи/.test(it) && /✗ textarea\[id="hidden-measure"\] — невидимо/.test(it) &&
+    /✓ textarea[^\n]*\[id="real"\][^\n]* — выбрано/.test(it) && !/TOKENSECRET/.test(rep + T.diagText());
+  console.log((c1 ? 'OK   ' : 'FAIL ') + 'Cohere: поле капчи последним на странице не взято, в отчёте все кандидаты с причиной, значение капчи в отчёт не попало:\n' + it.split('\n').filter((x) => /кандидат|    [✓✗]/.test(x)).map((x) => '    ' + x.trim()).join('\n'));
+  const sk = (rep.match(/пропущено блоков со слотами: [^\n]*/) || [''])[0];
+  const c2 = /сообщения модели \[общий\]: найдено 1/.test(it) && /сообщения человека \[общий\]: найдено 1/.test(it) && T.markers().length === 0 &&
+    /пропущено блоков со слотами: 3 \(/.test(sk) && /строка без признаков модели 2/.test(sk) && /черновик в рассуждениях 1/.test(sk);
+  console.log((c2 ? 'OK   ' : 'FAIL ') + `Cohere: модель — строка с Reasoning или «заново», человек — MessageBody; строки без признаков и черновики не документы (маркеров ${T.markers().length}); ${sk}`);
+  // настоящий документ модели в [data-component="Message"] pre code находится
+  const bot = X.document.querySelectorAll('[data-component="MessageRow"]')[4].querySelector('[data-component="Message"] [data-component="Markdown"]');
+  bot.insertAdjacentHTML('beforeend', '<div data-component="Pre"><pre class="overflow-x-auto"><div><code>!def two()\n    return 2\n!table: t\n| 1 | `!?two() == 2` |</code></div></pre></div>');
+  const ms2 = T.markers();
+  const c2b = ms2.length === 1 && !!ms2[0].el.closest('[data-component="Message"]');
+  console.log((c2b ? 'OK   ' : 'FAIL ') + `Cohere: документ модели в Message pre code найден (маркеров ${ms2.length})`);
+  const read = async () => { const r = await X.fetch('https://api.cohere.example/v2/chat', { method: 'POST' }); const rd = r.body.getReader(); while (!(await rd.read()).done); await new Promise((q) => setTimeout(q, 50)); return T.CAPS[T.CAPS.length - 1]; };
+  const a = await read(); fin = 'MAX_TOKENS'; const b = await read();
+  const c3 = a.text === 'Привет!' && a.finish === 'COMPLETE' && b.finish === 'MAX_TOKENS';
+  console.log((c3 ? 'OK   ' : 'FAIL ') + `Cohere v2 поток: текст «${a.text}» (рассуждения не в ответе), конец ${a.finish}, обрыв по длине ${b.finish}`);
+  // только поле капчи на странице: скрипт никуда не пишет
+  const Y = tab('capt', 'https://capt.example/', '<!doctype html><body><div class="grecaptcha-badge"><textarea class="g-recaptcha-response">TOK</textarea></div></body>');
+  Y.__TAMPEROS_TEST__ = true; runUserscript(Y, USER);
+  const YL = Y.__tamperos_tl; YL.tl.mode = 'attach'; YL.tlArm('📊 total: 1/1', 'шаг');
+  const c4 = YL.inputBox() === null && Y.document.querySelector('textarea').value === 'TOK' && /НЕ НАЙДЕНО .*никуда не пишет/.test(YL.inputsText()[0]);
+  console.log((c4 ? 'OK   ' : 'FAIL ') + 'на странице только поле капчи: поля ввода нет, метка и результат никуда не записаны');
+  return ok && c1 && c2 && c2b && c3 && c4;
+}
+
 async function tvpFinal(ok) {
   const X = tab('tlfin', 'https://tlfin.example/chat', '<!doctype html><body><div class="msgs"></div><form><textarea id="in"></textarea><button type="submit" aria-label="Send">→</button></form></body>');
   X.__TAMPEROS_TEST__ = true; X.TextDecoder = TextDecoder;
@@ -818,6 +872,37 @@ async function lazyKernel(ok) {
   return ok && c1 && c2 && c3;
 }
 
+// 0.5.11: машина не поднялась (Cohere: «Pyodide не поднялся: NetworkError»). В коробке понятная ошибка (что и с
+// какого хоста, CSP или сеть) и «копировать всё» есть и тут: ошибка, источник, документ. Буфер сначала отказывает.
+async function bootFail(ok) {
+  const P = tab('bootfail', 'https://bootfail.example/', '<!doctype html><body><pre><code>!table: t\n| 1 | `!?1 == 1` |</code></pre></body>');
+  P.__TAMPEROS_TEST__ = true; P.__failBoot = true;
+  runUserscript(P, USER);
+  await new Promise((r) => setTimeout(r, 1500));
+  const box = runBoxes(P.document)[0].shadowRoot, q = (s) => box.querySelector(s);
+  const c0 = q('.ca').hidden && q('.cs').hidden;
+  q('.go').click();
+  let st = '';
+  for (let i = 0; i < 60 && !/💥/.test(st); i++) { await new Promise((r) => setTimeout(r, 250)); st = q('.sum').textContent; }
+  const c1 = /💥 .*не загрузился https:\/\/cdn\.jsdelivr\.net\/pyodide\/v0\.27\.2\/full\/pyodide\.js с хоста cdn\.jsdelivr\.net: .*failed to load/.test(st) &&
+    /CSP сайта .*или в сети; политику сайта скрипт не обходит/.test(st);
+  console.log((c1 ? 'OK   ' : 'FAIL ') + 'машина не поднялась: в коробке что не загрузилось, с какого хоста и что причина в CSP или сети:\n    ' + st);
+  const c2 = c0 && !q('.ca').hidden && q('.cs').hidden;
+  let wt = 0;
+  Object.defineProperty(P.navigator, 'clipboard', { configurable: true, value: { writeText: () => { wt++; return Promise.reject(new Error('NotAllowedError')); } } });
+  P.document.execCommand = () => false;
+  q('.ca').click();
+  await new Promise((r) => setTimeout(r, 1700));
+  const ta = box.querySelector('textarea'), sel = ta ? ta.value.slice(ta.selectionStart, ta.selectionEnd) : '';
+  const c3 = wt === 1 && /💥 прогон не удался: Pyodide не поднялся/.test(sel) && /\nисточник: DOM/.test(sel) && /— что мост отправил —\n\[источник: DOM[^\]]*\]\n!table: t\n\| 1 \| `!\?1 == 1` \|/.test(sel);
+  Object.defineProperty(P.navigator, 'clipboard', { configurable: true, value: { writeText: (t) => { wt++; P.__clip = t; return Promise.resolve(); } } });
+  q('.ca').click();
+  await new Promise((r) => setTimeout(r, 50));
+  const c4 = /^💥 прогон не удался: Pyodide не поднялся/.test(P.__clip || '') && /!table: t/.test(P.__clip || '');
+  console.log((c2 && c3 && c4 ? 'OK   ' : 'FAIL ') + `после сбоя «копировать всё» видна (до прогона скрыта, «сводка» скрыта), буфер отказал — текст выделен (${sel.length} симв.), буфер работает — скопировано ошибка + документ`);
+  return ok && c1 && c2 && c3 && c4;
+}
+
 // Сайт, который теряет куски потока при показе (как oxalpha): ответ приходит SSE-потоком через fetch,
 // фронт рисует его в <pre>, но выбрасывает каждый 7-й кусок. Мост должен взять документ из перехвата.
 async function lossySite(ok) {
@@ -1011,6 +1096,8 @@ async function lossySite(ok) {
       ok = (await repTab(ok));
       ok = (await oxEmpty(ok));
       ok = (await gradioStreams(ok));
+      ok = (await cohere(ok));
+      ok = (await bootFail(ok));
       console.log(ok ? 'E2E OK' : 'E2E FAIL');
       process.exit(ok ? 0 : 1);
     }

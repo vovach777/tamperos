@@ -71,9 +71,17 @@ function syncfs(populate) {
   return new Promise((res, rej) => py.FS.syncfs(populate, (e) => e ? rej(e) : res()));
 }
 
+// Нарушения CSP сайта внутри воркера (blob-воркер живёт по политике страницы): что и каким правилом запрещено.
+const cspSeen = [];
+if (typeof self.addEventListener === 'function') self.addEventListener('securitypolicyviolation', (e) => { try { cspSeen.push(`${e.effectiveDirective || e.violatedDirective} запретил ${String(e.blockedURI || '').replace(/[?#].*$/, '')}`); } catch (_) {} });
+const host = (u) => { try { return new URL(u).host; } catch (_) { return u; } };
+const cspNote = () => (cspSeen.length ? '; CSP сайта: ' + [...new Set(cspSeen)].slice(0, 3).join('; ') : '');
 async function boot(msg) {
-  importScripts(PYODIDE_URL + 'pyodide.js');
-  py = await loadPyodide({indexURL: PYODIDE_URL});
+  // Что именно не загрузилось и откуда: отдельные сообщения для pyodide.js и для остальных файлов Pyodide.
+  try { importScripts(PYODIDE_URL + 'pyodide.js'); }
+  catch (e) { await new Promise((r) => setTimeout(r, 0)); throw new Error(`не загрузился ${PYODIDE_URL}pyodide.js с хоста ${host(PYODIDE_URL)}: ${e && e.message || e}${cspNote()}`); }
+  try { py = await loadPyodide({indexURL: PYODIDE_URL}); }
+  catch (e) { throw new Error(`не загрузились файлы Pyodide (pyodide.asm.wasm, python_stdlib.zip) с хоста ${host(PYODIDE_URL)}: ${e && e.message || e}${cspNote()}`); }
   const FS = py.FS;
   try { FS.mkdirTree(HOME); } catch (e) {}
   FS.mount(FS.filesystems.IDBFS, {}, HOME);
@@ -226,7 +234,7 @@ async function handle(m) {
 let queue = Promise.resolve();
 self.onmessage = (e) => {
   const m = e.data;
-  if (m.k === 'init') { ready = boot(m).catch((err) => postMessage({k: 'bootfail', error: String(err)})); return; }
+  if (m.k === 'init') { ready = boot(m).catch((err) => postMessage({k: 'bootfail', error: String(err && err.message || err), csp: cspSeen.slice(0, 3)})); return; }
   queue = queue.then(async () => {
     await ready;
     try {

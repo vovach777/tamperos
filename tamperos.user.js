@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ТамперОС
 // @namespace    tamperos
-// @version      0.5.10
+// @version      0.5.11
 // @description  Харнесс в браузере: своя машина (Pyodide) прямо на странице чата; находит ТВП в ответах, гоняет и петлёй отдаёт результат модели.
 // @match        *://*/*
 // @noframes
@@ -81,6 +81,8 @@
       () => o.choices && o.choices[0] && o.choices[0].text,
       () => o.choices && o.choices[0] && o.choices[0].message && o.choices[0].message.content,
       () => o.delta && (o.delta.text != null ? o.delta.text : o.delta.content),             // Anthropic и похожие
+      // Cohere v2 (api.cohere.com/v2/chat): content-delta → delta.message.content.text; рассуждения (content.thinking) не ответ
+      () => o.delta && o.delta.message && o.delta.message.content && !Array.isArray(o.delta.message.content) ? o.delta.message.content.text : null,
       () => o.message && typeof o.message.content === 'string' ? o.message.content : null,  // ollama
       () => o.response, () => o.token && (o.token.text != null ? o.token.text : o.token),
       () => o.content, () => o.text, () => o.data && deltaOf(o.data),
@@ -92,7 +94,7 @@
   function finishOf(o) {
     try {
       const c = o.choices && o.choices[0];
-      return (c && c.finish_reason) || o.stop_reason || (o.delta && o.delta.stop_reason) || o.done_reason ||
+      return (c && c.finish_reason) || o.stop_reason || (o.delta && (o.delta.stop_reason || o.delta.finish_reason)) || o.done_reason ||
         (o.candidates && o.candidates[0] && o.candidates[0].finishReason) || (o.message && o.message.stop_reason) || null;
     } catch (_) { return null; }
   }
@@ -355,7 +357,7 @@
           w.onmessage = (e) => {
             const m = e.data;
             if (m.k === 'ready') { clearTimeout(t); w.onmessage = onWorker; kSay('готова', {version: m.version}); resolve(true); return; }
-            if (m.k === 'bootfail') { clearTimeout(t); reject(new Error('Pyodide не поднялся: ' + m.error)); }
+            if (m.k === 'bootfail') { clearTimeout(t); reject(new Error('Pyodide не поднялся: ' + m.error + (m.csp && m.csp.length ? '' : ' — причина может быть в CSP сайта (script-src/connect-src для cdn.jsdelivr.net) или в сети; политику сайта скрипт не обходит'))); }
           };
           try { K.ib = isolated() && typeof SharedArrayBuffer === 'function' ? new Int32Array(new SharedArrayBuffer(4)) : null; } catch (_) { K.ib = null; }
           L(`машина: режим ${kMode()} (crossOriginIsolated=${isolated()})`);
@@ -628,16 +630,36 @@
 
     // Черновики из рассуждений модели (блок «thinking»/«reasoning» у сайта, как .thinking-container у MiniCPM5 на Gradio):
     // не документы, их не ищем и не гоняем. Настоящий документ — в самом ответе.
-    const THINK_SEL = '.thinking-container, .thinking-block, [class*="thinking" i], [class*="reasoning" i], [data-testid*="thinking" i], [data-testid*="reasoning" i], details.think, .think';
+    const THINK_SEL = '.thinking-container, .thinking-block, [class*="thinking" i], [class*="reasoning" i], [data-testid*="thinking" i], [data-testid*="reasoning" i], [data-component*="reasoning" i], [data-component*="thinking" i], details.think, .think';
     const inThink = (el) => !!(el.closest && el.closest(THINK_SEL));
+    // Документы из сообщений человека не документы модели (на Cohere он вставил стартовый промпт руками, и пример
+    // из промпта приняли за документ): их не ищем и не гоняем.
+    function closestSel(el, s) {
+      if (!s || !el.closest) return null;
+      try { return el.closest(s); } catch (_) { for (const p of s.split(',')) { try { const r = el.closest(p.trim()); if (r) return r; } catch (_) {} } return null; }
+    }
+    const inUser = (el) => !!closestSel(el, sel('user'));
+    // Cohere: строку модели видно по блоку Reasoning или по кнопке «заново» (она только у последнего ответа); строки
+    // человека бывают и в виде строк модели, но без этих признаков. Где признаков нет — чья строка, неясно: документ
+    // оттуда сам не берём (новый ответ всё равно приходит потоком).
+    const UNSURE_SEL = '[data-component="MessageRow"]:not(:has([data-component="Reasoning"])):not(:has(.icon-redo))';
+    const inUnsure = (el) => !!closestSel(el, UNSURE_SEL);
+    const skipWhy = (el) => inThink(el) ? 'черновик в рассуждениях' : inUser(el) ? 'сообщение человека' : inUnsure(el) ? 'строка без признаков модели' : '';
+    // блоки со слотами, которые поиск документов пропустил, с причиной — для отчёта
+    function skippedMarkers() {
+      const out = [];
+      for (const t of document.querySelectorAll('table')) if (!isOurs(t) && [...t.querySelectorAll('code')].some((c) => c.textContent.trim().startsWith('!')) && skipWhy(t)) out.push(skipWhy(t));
+      for (const p of document.querySelectorAll('pre')) if (!isOurs(p) && !p.closest('table') && RAW_SLOT.test(codeOf(p).textContent) && skipWhy(p)) out.push(skipWhy(p));
+      return out;
+    }
     function markers() {
       const out = [];
       for (const t of document.querySelectorAll('table')) {
-        if (isOurs(t) || inThink(t)) continue;
+        if (isOurs(t) || skipWhy(t)) continue;
         if ([...t.querySelectorAll('code')].some((c) => c.textContent.trim().startsWith('!'))) out.push({el: t, raw: false});
       }
       for (const p of document.querySelectorAll('pre')) {
-        if (isOurs(p) || p.closest('table') || inThink(p)) continue;
+        if (isOurs(p) || p.closest('table') || skipWhy(p)) continue;
         if (RAW_SLOT.test(codeOf(p).textContent)) out.push({el: p, raw: true});
       }
       out.sort((a, b) => (a.el.compareDocumentPosition(b.el) & Node.DOCUMENT_POSITION_FOLLOWING) ? -1 : 1);
@@ -806,18 +828,25 @@
       q(box, '.sent').textContent = `[источник: ${source}]\n` + doc; q(box, '.sentd').hidden = false;
       const r = await request('tvp', doc, say);
       q(box, '.go').disabled = false;
-      if (!r.ok) { say(''); q(box, '.sum').textContent = '💥 ' + r.error; return; }
+      const btnCopy = (cls, text) => { const b = q(box, cls); b.hidden = false; b.onclick = () => {
+        const t = typeof text === 'function' ? text() : text;
+        // при отказе буфера текст показывается и выделяется здесь же, для долгого нажатия
+        copyNow(t, say, q(box, '.sum'));
+      }; };
+      // Прогон не удался (машина не поднялась и т.п.): «копировать всё» тоже есть — ошибка, источник и документ,
+      // чтобы переслать вручную (его просьба с Cohere, 2027-01-02).
+      if (!r.ok) {
+        say(''); q(box, '.sum').textContent = '💥 ' + r.error;
+        q(box, '.cs').hidden = true;
+        btnCopy('.ca', () => ['💥 прогон не удался: ' + r.error, `источник: ${source}`, '', '— что мост отправил —', `[источник: ${source}]\n` + doc].join('\n'));
+        return;
+      }
       say(`готово, ${new Date().toLocaleTimeString()}`);
       q(box, '.sum').textContent = r.result.summary + `\nисточник: ${source}`;
       const rows = r.result.results || [];
       // «копировать сводку» — коротко, для пересылки модели: строки 📊 и провалы. «копировать всё» — для диагностики.
       const short = shortReport(r.result);
       const full = () => fullReport(r.result, source, doc);
-      const btnCopy = (cls, text) => { const b = q(box, cls); b.hidden = false; b.onclick = () => {
-        const t = typeof text === 'function' ? text() : text;
-        // при отказе буфера текст показывается и выделяется здесь же, для долгого нажатия
-        copyNow(t, say, q(box, '.sum'));
-      }; };
       btnCopy('.cs', short); btnCopy('.ca', full);
       const det = q(box, 'details');
       det.hidden = !rows.length;
@@ -857,8 +886,10 @@
     }
     // Поле ввода и кнопка «отправить», как их нашёл мост (подсветка: меню «ТамперОС: показать поле ввода и кнопку»).
     function inputsText() {
-      const el = inputBox(), b = el && sendBtn(el, true);
-      return [`поле ввода [${selSrc('input')}]: ${el ? hxPath(el) : 'НЕ НАЙДЕНО (ищу ' + sel('input') + ')'}`,
+      const el = inputBox(), b = el && sendBtn(el, true), cands = inputCands();
+      const short = (e) => e.tagName.toLowerCase() + attrs(e, /^(id|class|name|role|aria-label|placeholder)$/).replace(/\[class="([^"]{40})[^"]*"\]/, '[class="$1…"]');
+      return [`поле ввода [${selSrc('input')}]: ${el ? hxPath(el) : 'НЕ НАЙДЕНО (ищу ' + sel('input') + ') — скрипт никуда не пишет'}`,
+        `кандидаты в поле ввода: ${cands.length}` + cands.slice(-8).map((c) => `\n    ${c.el === el ? '✓' : '✗'} ${short(c.el)} — ${c.why || (c.el === el ? 'выбрано' : 'годно, но не последнее')}`).join(''),
         `кнопка «отправить» [${selSrc('send')}]: ${b ? hxPath(b) + `  «${label(b).slice(0, 40)}»` + (b.disabled ? ' (сейчас неактивна)' : '') : el ? 'не найдена — отправка нажатием Enter в поле' : '—'}`,
         ...['assistant', 'user', 'stop', 'cont'].map((k) => `${SEL_NAMES[k]} [${selSrc(k)}]: найдено ${qsa(sel(k)).length}${badSel(sel(k)) ? ' — НЕВЕРНЫЙ СЕЛЕКТОР' : ''}${selSite[k] ? ' · ' + selSite[k] : ''}`)];
     }
@@ -941,6 +972,7 @@
       out.push(`на странице: <pre> ${all('pre').length}, <table> ${all('table').length}, <code> ${all('code').length}`);
       const ms = markers(), cs = clusters();
       out.push(`маркеров ТВП: ${ms.length} (таблиц со слотами ${ms.filter((m) => !m.raw).length}, блоков кода ${ms.filter((m) => m.raw).length}); документов: ${cs.length}`);
+      { const sk = skippedMarkers(); if (sk.length) { const by = {}; sk.forEach((w) => { by[w] = (by[w] || 0) + 1; }); out.push(`пропущено блоков со слотами: ${sk.length} (${Object.entries(by).map(([w, n]) => w + ' ' + n).join(', ')})`); } }
       for (let i = 0; i < cs.length; i++) {
         const c = cs[i], root = rootOf(c, cs), sent = serialize(root);
         out.push('', `=== документ ${i + 1}: ${c.length} маркер(ов)`, `корень: ${hxPath(root)}`);
@@ -972,7 +1004,7 @@
       out.push('', 'область чата: ' + hxPath(chat));
       let left = 260;
       const tree = (e, d) => {
-        if (left-- <= 0 || /^(script|style|svg)$/i.test(e.tagName) || isOurs(e)) return;
+        if (left-- <= 0 || /^(script|style|svg)$/i.test(e.tagName) || isOurs(e) || isCaptcha(e)) return;
         const own = Array.from(e.childNodes).filter((n) => n.nodeType === 3).map((n) => n.data.trim()).join(' ').trim();
         out.push('  '.repeat(d) + e.tagName.toLowerCase() + attrs(e, /^(id|class|role|aria-label|title|data-)/) + (own ? ` «${cut(own, 40)}»` : ''));
         for (const ch of e.children) tree(ch, d + 1);
@@ -1433,8 +1465,8 @@
     const SELX_GEN = {
       input: 'textarea, [contenteditable="true"]',
       send: '',                                       // общее правило — эвристика sendBtn() возле поля ввода
-      assistant: '.msg-assistant, [data-message-author-role="assistant"], [data-role="assistant"], [data-testid*="assistant"], .message.assistant, .assistant-message, .bot-message .content-container',
-      user: '.msg-user, [data-message-author-role="user"], [data-role="user"], [data-testid*="user-message"], .message.user, .user-message',
+      assistant: '.msg-assistant, [data-message-author-role="assistant"], [data-role="assistant"], [data-testid*="assistant"], .message.assistant, .assistant-message, .bot-message .content-container, [data-component="MessageRow"]:has([data-component="Reasoning"]) [data-component="Message"] [data-component="Markdown"], [data-component="MessageRow"]:has(.icon-redo) [data-component="Message"] [data-component="Markdown"]',
+      user: '.msg-user, [data-message-author-role="user"], [data-role="user"], [data-testid*="user-message"], .message.user, .user-message, [data-component="MessageRow"] [data-component="MessageBody"]',
       stop: 'button[aria-label*="Stop" i], button[data-testid*="stop" i], button[title*="Stop" i], button[aria-label*="Стоп" i], button[title*="Стоп" i]',
       cont: '',                                       // общее правило — кнопка «Продолжить/Continue» в последнем ответе модели
     };
@@ -1446,17 +1478,48 @@
     let selSite = GM_getValue(SELK, {});
     const sel = (k) => selSite[k] || (SITE_ADAPTERS[location.host] || {})[k] || SELX_GEN[k];
     const selSrc = (k) => (selSite[k] ? 'свой для сайта' : (SITE_ADAPTERS[location.host] || {})[k] ? 'встроенный адаптер' : SELX_GEN[k] ? 'общий' : 'эвристика');
-    function qsa(s) { if (!s) return []; try { return Array.from(document.querySelectorAll(s)).filter((e) => !isOurs(e)); } catch (_) { return []; } }
-    const badSel = (s) => { if (!s) return ''; try { document.querySelector(s); return ''; } catch (e) { return 'неверный селектор'; } };
+    // Список селекторов через запятую: браузер без :has() отвергает весь список, поэтому при ошибке — по частям.
+    const selParts = (s) => s.split(',').map((x) => x.trim()).filter(Boolean);
+    function qsa(s) {
+      if (!s) return [];
+      let a;
+      try { a = Array.from(document.querySelectorAll(s)); } catch (_) {
+        const set = new Set();
+        for (const p of selParts(s)) { try { document.querySelectorAll(p).forEach((e) => set.add(e)); } catch (_) {} }
+        a = [...set].sort((x, y) => (x.compareDocumentPosition(y) & Node.DOCUMENT_POSITION_FOLLOWING) ? -1 : 1);
+      }
+      return a.filter((e) => !isOurs(e));
+    }
+    const badSel = (s) => { if (!s) return ''; try { document.querySelector(s); return ''; } catch (e) { return selParts(s).some((p) => { try { document.querySelector(p); return true; } catch (_) { return false; } }) ? '' : 'неверный селектор'; } };
     const SELX = new Proxy({}, {get: (t, k) => sel(k)});
     const hnorm = (x) => x.replace(/\s+/g, ' ').trim();
     function hhash(x) { let h = 5381; for (let i = 0; i < x.length; i++) h = ((h << 5) + h + x.charCodeAt(i)) | 0; return x.length + ':' + h; }
     const lastOfSel = (s) => { const n = qsa(s); return n.length ? n[n.length - 1] : null; };
-    function inputBox() {
+    // Служебные поля капчи (ответ reCAPTCHA, hCaptcha, Turnstile) — не поле ввода ни на каком сайте, даже по своему
+    // селектору: их не читаем, не пишем и значение в отчёт не кладём. Саму капчу скрипт не трогает.
+    const CAPTCHA_SELF = '.g-recaptcha-response, [name="g-recaptcha-response"], [id^="g-recaptcha-response"], .h-captcha-response, [name="h-captcha-response"], [name="cf-turnstile-response"], [id*="captcha" i], [class*="captcha" i], [name*="captcha" i]';
+    const CAPTCHA_BOX = '.grecaptcha-badge, .g-recaptcha, .h-captcha, .cf-turnstile';   // виджеты целиком; чужие обёртки со словом captcha в классе — нет
+    const isCaptcha = (e) => { try { return !!(e.matches && (e.matches(CAPTCHA_SELF) || e.closest(CAPTCHA_BOX))); } catch (_) { return false; } };
+    // Видимость: свои стили и предков; размер — только где браузер считает раскладку (в тестах без раскладки его нет).
+    function visible(e) {
+      if (e.closest('[hidden], [aria-hidden="true"]')) return false;
+      for (let n = e; n && n.nodeType === 1; n = n.parentElement) { const cs = getComputedStyle(n); if (cs.display === 'none' || cs.visibility === 'hidden') return false; }
+      const layout = document.documentElement.getBoundingClientRect().height > 0;
+      if (layout) { const r = e.getBoundingClientRect(); if (r.width < 2 || r.height < 2) return false; }
+      return true;
+    }
+    // Все кандидаты в поле ввода с причиной отказа ('' — годен): отчёт перечисляет их, inputBox берёт последний годный.
+    function inputCands() {
       const asel = sel('assistant');
-      const n = qsa(sel('input')).filter((e) => !e.readOnly && !/system/i.test(e.id + (e.getAttribute('placeholder') || '')) &&
-        !(asel && !badSel(asel) && e.closest(asel)) && !e.closest('[data-state="inactive"], [hidden]'));
-      return n.length ? n[n.length - 1] : null;
+      return qsa(sel('input')).map((e) => {
+        const why = isCaptcha(e) ? 'служебное поле капчи' : e.readOnly ? 'только чтение' : /system/i.test(e.id + (e.getAttribute('placeholder') || '')) ? 'системное сообщение' :
+          asel && !badSel(asel) && e.closest(asel) ? 'внутри сообщения модели' : e.closest('[data-state="inactive"]') ? 'неактивная вкладка' : !visible(e) ? 'невидимо' : '';
+        return {el: e, why};
+      });
+    }
+    function inputBox() {
+      const n = inputCands().filter((c) => !c.why);
+      return n.length ? n[n.length - 1].el : null;
     }
     function setInput(text) {
       const el = inputBox();
