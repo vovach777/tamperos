@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         oxalpha.com — UTF-8/SSE fix
+// @name         oxalpha.com — UTF-8/SSE fix, ads hidden
 // @namespace    oxalpha-fix
-// @version      1.0.0
-// @description  Only the site fix, without the harness: the answer stream of /api/chat is regrouped into whole SSE events with whole UTF-8 letters, so no event and no letter is lost on a chunk boundary.
+// @version      1.1.0
+// @description  Only the site fix, without the harness: the answer stream of /api/chat is regrouped into whole SSE events with whole UTF-8 letters, so no event and no letter is lost on a chunk boundary. Google ad blocks are hidden.
 // @downloadURL  https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos3/oxalpha-fix.user.js
 // @updateURL    https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos3/oxalpha-fix.user.js
 // @match        *://oxalpha.com/*
@@ -10,11 +10,26 @@
 // @grant        unsafeWindow
 // ==/UserScript==
 //
-// The fix itself is section 1 of oxalpha-agent.user.js 3.6.7 (tos2), unchanged. The agent, if it is installed too, sees
+// The stream fix is section 1 of oxalpha-agent.user.js 3.6.7 (tos2), unchanged. The agent, if it is installed too, sees
 // the same mark and does not wrap fetch a second time. Numbers in the console: oxalphaFix (responses, chunks, U+FFFD).
 (function () {
   'use strict';
   const W = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+  // ---- ads: only hidden by CSS, nothing is blocked and no request of the site is touched ----
+  // Google Auto ads: blocks in the text, the strip stuck to an edge of the screen, the full-screen one (vignette).
+  const AD = 'ins.adsbygoogle, .google-auto-placed, [id^="google_ads_iframe"], [id^="aswift_"], [id^="div-gpt-ad"], iframe[src*="googlesyndication.com"], iframe[src*="doubleclick.net"]';
+  const css = `${AD} { display: none !important; }`;
+  const addCss = () => {
+    const at = document.head || document.documentElement;
+    if (!at) return false;
+    const st = document.createElement('style');
+    st.id = 'oxalpha-fix-ads'; st.textContent = css; at.appendChild(st);
+    return true;
+  };
+  if (typeof document !== 'undefined' && !addCss()) {
+    const mo = new MutationObserver(() => { if (addCss()) mo.disconnect(); });
+    mo.observe(document, {childList: true});
+  }
   const stats = {responses: 0, chunksIn: 0, chunksOut: 0, replacementChars: 0};
   W.oxalphaFix = stats;
   const origFetch = W.fetch;
