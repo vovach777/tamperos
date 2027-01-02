@@ -14,7 +14,7 @@ async function perms(path) {
   await p.setRequestInterception(true);
   p.on('request', async (q) => {
     const u = q.url();
-    if (u.endsWith('/gm.js')) { const s = await (await fetch(q.url())).text(); return q.respond({ status: 200, contentType: 'text/javascript', body: s.replace("GM_setValue('tos.vos', true);", "GM_setValue('tos.vos', false);") }); }
+    if (u.endsWith('/gm.js')) { const s = await (await fetch(q.url())).text(); return q.respond({ status: 200, contentType: 'text/javascript', body: s }); }
     if (/^https:\/\/cdn\.jsdelivr\.net\//.test(u)) { jsd++; return q.respond({ status: 200, contentType: 'text/javascript', headers: { 'access-control-allow-origin': '*' }, body: '/* probe */' }); }
     q.continue();
   });
@@ -36,13 +36,13 @@ async function perms(path) {
 const sh = (x) => x.sec.split('\n').map((l) => '    ' + l).join('\n');
 const a = await perms('/chat-perm');
 t('без CSP: всё «да», нарушений нет', /пробы готовы/.test(a.st) && a.first && /воркер из blob: да/.test(a.sec) && /WebAssembly в воркере: да/.test(a.sec) && /eval в воркере: да/.test(a.sec) &&
-  /fetch с cdn\.jsdelivr\.net .*: да: HTTP 200/.test(a.sec) && /importScripts с cdn\.jsdelivr\.net .*: да/.test(a.sec) && /IndexedDB в воркере .*: да/.test(a.sec) && /хранилище сайта: занято/.test(a.sec) && /нарушения CSP во время проб: не было/.test(a.sec), sh(a));
+  /fetch с cdn\.jsdelivr\.net .*: да: HTTP 200/.test(a.sec) && !/importScripts/.test(a.sec) && /IndexedDB в воркере .*: да/.test(a.sec) && /хранилище сайта: занято/.test(a.sec) && /нарушения CSP во время проб: не было/.test(a.sec), sh(a));
 const b = await perms('/csp/perm');
-t("чужие хосты запрещены, 'wasm-unsafe-eval' есть: WebAssembly да, eval нет, fetch и importScripts нет, правила названы",
+t("чужие хосты запрещены, 'wasm-unsafe-eval' есть: WebAssembly да, eval нет, fetch нет, правило названо",
   /WebAssembly в воркере: да/.test(b.sec) && /eval в воркере: нет: EvalError/.test(b.sec) && /new Function в воркере: нет: EvalError/.test(b.sec) &&
-  /fetch с cdn\.jsdelivr\.net .*: нет: TypeError/.test(b.sec) && /importScripts с cdn\.jsdelivr\.net .*: нет: NetworkError/.test(b.sec) &&
-  /нарушения CSP во время проб: .*connect-src запретил https:\/\/cdn\.jsdelivr\.net/.test(b.sec) && /script-src(-elem)? запретил https:\/\/cdn\.jsdelivr\.net\/pyodide/.test(b.sec) && b.jsd === 0, sh(b));
+  /fetch с cdn\.jsdelivr\.net .*: нет: TypeError.*без этого машина не поднимется/.test(b.sec) &&
+  /нарушения CSP во время проб: .*connect-src запретил https:\/\/cdn\.jsdelivr\.net\/gh\/vovach777\/vos\.js@e57ea2a/.test(b.sec) && b.jsd === 0, sh(b));
 const c = await perms('/cspx/perm');
-t('запрещено и то и другое: WebAssembly нет с подсказкой про wasm-unsafe-eval', /WebAssembly в воркере: нет: CompileError.*wasm-unsafe-eval/.test(c.sec) && /fetch с cdn\.jsdelivr\.net .*: нет/.test(c.sec) && /importScripts .*: нет/.test(c.sec) && c.jsd === 0, sh(c));
+t('запрещено и то и другое: WebAssembly нет с подсказкой про wasm-unsafe-eval', /WebAssembly в воркере: нет: CompileError.*wasm-unsafe-eval/.test(c.sec) && /fetch с cdn\.jsdelivr\.net .*: нет/.test(c.sec) && c.jsd === 0, sh(c));
 console.log(ok ? 'PERMS OK' : 'PERMS FAIL');
 await br.close(); srv.kill(); process.exit(ok ? 0 : 1);

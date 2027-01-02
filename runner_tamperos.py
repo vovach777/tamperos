@@ -172,6 +172,16 @@ def _fmt(val):
     return "∅" if val is None else repr(val).replace("|", "\\|")
 
 def run_doc(doc_text, persistent_journal=None):
+    # tos4 (машина vos.js): документ с await — под asyncio.run, если цикла событий ещё нет; остальные, как раньше,
+    # за один шаг корутины (сроки слотов и вывод те же)
+    if "await" in doc_text:
+        try:
+            import asyncio
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return asyncio.run(run_doc_async(doc_text, persistent_journal))
+        except ImportError:
+            pass
     co = run_doc_async(doc_text, persistent_journal)
     try:
         co.send(None)

@@ -21,7 +21,7 @@ if (!isMainThread) {
   }
   globalThis.postMessage = (m) => parentPort.postMessage(m);
   globalThis.importScripts = (...urls) => { for (const u of urls) vm.runInThisContext(fs.readFileSync(local(u), 'utf8'), { filename: local(u) }); };
-  globalThis.fetch = async (u) => new Response(fs.readFileSync(local(u)));
+  globalThis.fetch = async (u) => { if (workerData.failNet) throw new TypeError('Failed to fetch'); return new Response(fs.readFileSync(local(u))); };   // failNet: сеть или CSP не пускают
   const wf = workerData.worker || path.join(__dirname, '..', 'vosworker.js');
   vm.runInThisContext(fs.readFileSync(wf, 'utf8'), { filename: path.basename(wf) });
   parentPort.on('message', (data) => globalThis.onmessage({ data }));
@@ -104,7 +104,7 @@ if (!isMainThread) {
     const s2 = await call({ k: 'tvp', doc: '!def async seven()\n    return 7\n!def async nap()\n    return await seven()\n!def async yes()\n    return await nap() == 7\n!table: a\n| 1 | `!?await nap() == 7` |\n| 2 | `!?yes()` |\n' });
     t('async !def и await: ' + (s2.summary || s2.error).split('\n')[0], s2.k === 'done' && /2\/2/.test(s2.summary));
     const s2b = await call({ k: 'tvp', doc: '!def async nap()\n    import asyncio\n    await asyncio.sleep(0.05)\n!table: a\n| 1 | `!?await nap() is None` |\n' });
-    t('настоящий await (asyncio.sleep): ' + (s2b.summary || s2b.error).split('\n')[0], s2b.k === 'done' && /total: 0\/1/.test(s2b.summary) && /ModuleNotFoundError/.test(s2b.summary));
+    t('настоящий await (asyncio.sleep, tos4: документ под asyncio.run): ' + (s2b.summary || s2b.error).split('\n')[0], s2b.k === 'done' && /total: 1\/1/.test(s2b.summary));
     const s3 = await call({ k: 'tvp', doc: '!init: fresh=False\n!table: j\n| 1 | `!?journal.setdefault("n", 0) >= 0` |\n' });
     const s4 = await call({ k: 'cell', code: '_tvp_persist' });
     t('после таймаута ядро живо, журнал между прогонами: ' + s4.value, s3.k === 'done' && s4.k === 'done' && /'n': 0/.test(s4.value || ''));

@@ -69,8 +69,8 @@ function tab(name, url, html) {
           this.q = null; return;
         }
         const vos = /Машина vos\.js для ТамперОС|machworker\.js — машина vos\.js/.test(src);
-        this.w = vos ? new NodeWorker(path.join(here, 'vos_node.cjs'), { workerData: { dir: process.env.VOS_DIR || '/home/claude/try046/root', worker: process.env.VOS_WORKER_FILE || (/machworker\.js — машина/.test(src) ? '/home/claude/try046/root/mach/machworker.js' : '') } })
-          : new NodeWorker(path.join(here, 'node_worker_shim.cjs'), { workerData: { machineDir, failBoot: !!w.__failBoot } });
+        this.w = vos ? new NodeWorker(path.join(here, 'vos_node.cjs'), { workerData: { failNet: !!w.__failBoot, dir: process.env.VOS_DIR || '/home/claude/try046/root', worker: process.env.VOS_WORKER_FILE || (/machworker\.js — машина/.test(src) ? '/home/claude/try046/root/mach/machworker.js' : '') } })
+          : (() => { throw new Error('tos4: воркер не машины vos.js (Pyodide в tos4 нет)'); })();
         this.w.on('message', (d) => this.onmessage && this.onmessage({ data: d }));
         this.w.on('error', (e) => this.onerror && this.onerror(e));
         for (const [m, t] of this.q) this.w.postMessage(m, t);
@@ -86,58 +86,17 @@ function tab(name, url, html) {
 // Чат с моделью «по сценарию» и харнесс hx в петле: New → стартовый текст в поле → отправка → ответ потоком →
 // машина выполняет шаг по контракту v3 → наблюдение уходит в чат (send) → следующий ответ → DONE.
 async function hxChat(ok) {
-  const X = tab('hxchat', 'https://hxchat.example/chat', '<!doctype html><body><div class="msgs"></div><form><textarea id="in"></textarea><button type="submit" aria-label="Send">→</button></form></body>');
-  X.__TAMPEROS_TEST__ = true; X.TextDecoder = TextDecoder;
-  const replies = [
-    'STEP 1\n<<<RUN\nx = 6*7\nprint("x =", x)\n>>>\n',
-    '<<<RUN\nopen("res.txt","w").write(str(x))\nprint("записал", x)\n>>>\n<<<WRITE path=check.py\nassert open("res.txt").read().strip() == "42"\nprint("CHECK: 1/1")\n>>>\nDONE\nЗаписал 42 в res.txt, проверено check.py.',
-  ];
-  let turn = 0; const seenByModel = [];
-  X.fetch = async () => {
-    const text = replies[Math.min(turn, replies.length - 1)]; turn++;
-    const enc = new TextEncoder();
-    const body = new ReadableStream({ async start(ctl) {
-      for (let i = 0; i < text.length; i += 20) { ctl.enqueue(enc.encode('data: ' + JSON.stringify({ choices: [{ delta: { content: text.slice(i, i + 20) } }] }) + '\n\n')); await new Promise((r) => setTimeout(r, 3)); }
-      ctl.enqueue(enc.encode('data: [DONE]\n\n')); ctl.close();
-    } });
-    return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
-  };
+  // tos4: hx v3 работает на Pyodide и остался в tos3; здесь вкладки нет, запрос hx честно отвечает отказом
+  const X = tab('hxchat', 'https://hxchat.example/chat', '<!doctype html><body><form><textarea id="in"></textarea></form></body>');
+  X.__TAMPEROS_TEST__ = true;
+  store.set('tos.win.hxchat.example', { tab: 'hx', opened: true });
   runUserscript(X, USER);
-  // «фронт»: по нажатию Send — сообщение человека в ленту, запрос к /api/chat, ответ рисуется (как markdown, неточно)
-  const form = X.document.querySelector('form'), ta = X.document.getElementById('in');
-  form.addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const t = ta.value; ta.value = ''; seenByModel.push(t);
-    const u = X.document.createElement('div'); u.className = 'msg msg-user'; u.textContent = t; X.document.querySelector('.msgs').appendChild(u);
-    const res = await X.fetch('/api/chat', { method: 'POST' }); const rd = res.body.getReader(); let all = '';
-    for (;;) { const { done, value } = await rd.read(); if (done) break; all += new TextDecoder().decode(value); }
-    const a = X.document.createElement('div'); a.className = 'msg msg-assistant'; a.textContent = all.replace(/>>>/g, '»»»'); X.document.querySelector('.msgs').appendChild(a);
-  });
-  // кнопка submit в jsdom сама шлёт submit формы
-  const th = X.__tamperos_hx;
   X.__tamperos.toggleWin();
-  const w = X.__tamperos.getWin(); w.shadowRoot.querySelector('.tabs button[data-t="hx"]').click();
-  await new Promise((r) => setTimeout(r, 1200));
-  const hp = w.shadowRoot.querySelector('.hx');
-  hp.querySelector('.ses').value = 'demo1'; hp.querySelector('.ses').dispatchEvent(new X.Event('change'));
-  hp.querySelector('.snd').checked = true; hp.querySelector('.snd').dispatchEvent(new X.Event('change'));
-  ta.value = 'Посчитай 6*7 и положи в res.txt';
-  hp.querySelector('.new').click();
-  for (let i = 0; i < 60 && !/^\[HARNESS RESUME PACK\]/.test(ta.value); i++) await new Promise((r) => setTimeout(r, 250));
-  const c1 = /^\[HARNESS RESUME PACK\] demo1/.test(ta.value) && /ЗАДАЧА 1:\nПосчитай 6\*7/.test(ta.value);
-  console.log((c1 ? 'OK   ' : 'FAIL ') + 'hx New: стартовый текст (контракт v3 + цель из поля ввода) вставлен в поле, ' + ta.value.length + ' симв.');
-  hp.querySelector('.lp').checked = true; hp.querySelector('.lp').dispatchEvent(new X.Event('change'));
-  X.document.querySelector('button[type=submit]').click();           // человек отправляет стартовый текст сам
-  let st = '';
-  for (let i = 0; i < 120 && !/DONE/.test(st); i++) { await new Promise((r) => setTimeout(r, 500)); st = th.state().hxStatus; }
-  console.log('hx: ' + st + ' · модель получила сообщений: ' + seenByModel.length);
-  console.log(seenByModel.slice(1, 4).map((x) => '  → ' + JSON.stringify(x)).join('\n'));
-  const c2 = /DONE/.test(st) && seenByModel.length === 2 && /x = 42/.test(seenByModel[1]);
-  console.log((c2 ? 'OK   ' : 'FAIL ') + 'hx петля: ответ из потока (экран портит >>>), шаг 1 выполнен, наблюдение отправлено, шаг 2 видит x, check.py → DONE');
-  const files = JSON.stringify((await X.__tamperos_k.kCall({ k: 'ls' })).files);
-  const c3 = /hx\/workspaces\/demo1\/res\.txt/.test(files);
-  console.log((c3 ? 'OK   ' : 'FAIL ') + 'hx: res.txt в /home/hx/workspaces/demo1 машины этой страницы');
-  return ok && c1 && c2 && c3;
+  const sh = X.__tamperos.getWin().shadowRoot;
+  const r = await X.__tamperos_k.request('hx', '', () => {}, { hx: { op: 'new' } });
+  const c1 = !sh.querySelector('.tabs button[data-t="hx"]') && X.__tamperos.wstate().tab === 'loop' && !r.ok && /tos3/.test(r.error) && X.__workers === 0;
+  console.log((c1 ? 'OK   ' : 'FAIL ') + `hx v3 в tos4 нет: вкладки нет, сохранённая вкладка hx открылась как «ТВП-петля», запрос: ${r.error}`);
+  return ok && c1;
 }
 
 // ТВП-петля (0.4.0): «Начать» → стартовый промпт ТВП с целью уходит в чат → ответ потоком с документом →
@@ -381,8 +340,8 @@ async function tvpHxLogic(ok) {
   // интерфейс машины
   const M = X.__tamperos_k.MACH;
   const w = await M.write('tos3/a.txt', 'привет'), r = await M.read('tos3/a.txt'), c = await M.cell('x = 40\nx + 2'), c2b = await M.cell('x + 1'), sh = await M.cmd('ls');
-  const c9 = w.ok && r.ok && r.text === 'привет' && c.ok && c.value === '42' && c2b.value === '41' && !sh.ok && M.status().backend === 'pyodide';
-  console.log((c9 ? 'OK   ' : 'FAIL ') + `интерфейс машины: write/read ${r.text}, ячейки живут (${c.value}, ${c2b.value}), cmd: ${sh.error}`);
+  const c9 = w.ok && r.ok && r.text === 'привет' && c.ok && c.value === '42' && c2b.value === '41' && sh.ok && /tos3/.test(sh.out) && M.status().backend === 'vos.js';
+  console.log((c9 ? 'OK   ' : 'FAIL ') + `интерфейс машины: write/read ${r.text}, ячейки живут (${c.value}, ${c2b.value}), cmd ls: ${JSON.stringify(sh.out || sh.error)}`);
   return ok && c1 && c2 && c3 && c4 && c5 && c6 && c7 && c8 && c9;
 }
 
@@ -392,21 +351,21 @@ async function vosMachine(ok) {
   const X = tab('vosm', 'https://vosm.example/chat', '<!doctype html><body><form><textarea></textarea></form></body>');
   X.__TAMPEROS_TEST__ = true;
   runUserscript(X, USER);
-  const M0 = X.__tamperos_k.MACH, off = await M0.cmd('echo hi');
-  const c1 = !off.ok && /выключена/.test(off.error) && X.__workers === 0;
-  console.log((c1 ? 'OK   ' : 'FAIL ') + 'vos.js выключена по умолчанию: ' + off.error + `, воркеров ${X.__workers}`);
+  await new Promise((q) => setTimeout(q, 300));
+  const c1 = X.__workers === 0 && !/машина vos\.js…/.test(Object.keys(globalThis.__menu || {}).join('|'));
+  console.log((c1 ? 'OK   ' : 'FAIL ') + `tos4: машина не грузится без запроса (воркеров ${X.__workers}), выключателя в меню нет`);
   const Y = tab('vosm2', 'https://vosm2.example/chat', '<!doctype html><body><form><textarea></textarea></form></body>');
-  Y.__TAMPEROS_TEST__ = true; Y.GM_setValue('tos.vos', true);
+  Y.__TAMPEROS_TEST__ = true;
   runUserscript(Y, USER);
   const M = Y.__tamperos_k.MACH;
   const a = await M.cmd('echo hi; echo err >&2; exit 2');
   const b = await M.cmd("cat > t.c <<'E'\n#include <stdio.h>\nint main(void) { printf(\"%d\\n\", 6 * 7); return 0; }\nE\ntcc t.c -o t && ./t");
   const c = await M.cmd('ls');
-  const c2 = a.ok && a.out === 'hi\n' && a.err === 'err\n' && a.code === 2 && b.ok && b.out === '42\n' && b.code === 0 && /t\.c/.test(c.out) && /pyodide \+ vos\.js/.test(M.status().backend);
+  const c2 = a.ok && a.out === 'hi\n' && a.err === 'err\n' && a.code === 2 && b.ok && b.out === '42\n' && b.code === 0 && /t\.c/.test(c.out) && M.status().backend === 'vos.js';
   console.log((c2 ? 'OK   ' : 'FAIL ') + `vos.js включена: echo ${JSON.stringify(a.out)}/${JSON.stringify(a.err)}/${a.code}, tcc → ${JSON.stringify(b.out)} (${b.ms} мс), ls ${JSON.stringify(c.out)}${b.ok ? '' : ' ' + b.error} ${b.err || ''}`);
   const d = Y.__tamperos.diagText();
-  const c3 = /vos\.js \(sh, tcc\): готова/.test(d);
-  console.log((c3 ? 'OK   ' : 'FAIL ') + 'диагностика: ' + (d.split('\n').find((l) => /^vos\.js/.test(l)) || '—'));
+  const c3 = /машина vos\.js \(sh, tcc, Python\): готова/.test(d);
+  console.log((c3 ? 'OK   ' : 'FAIL ') + 'диагностика: ' + (d.split('\n').find((l) => /^машина vos\.js/.test(l)) || '—'));
   // ячейки Python vos.js: переменные живут, sh() видит файлы cmd(), таймаут: 0x03, а если висит внутри C — стоп воркера
   const p1 = await M.vos.cell('y = 6 * 7'), p2 = await M.vos.cell('print(y); sh("./t")\ny + 1');
   const p3 = await M.vos.cell('while True: pass', { timeout: 1 }), p4 = await M.vos.cell('y');
@@ -424,8 +383,12 @@ async function vosMachine(ok) {
   const d3 = await M.vos.runDoc('!init: TIMEOUT=0.5\n!table: h\n| 1 | `!?sum(range(10**13)) > 0` |\n');
   const d4 = await M.vos.runDoc('!table: e\n| 1 | `!?1 == 1` |\n');
   const c7 = d3.ok && d3.result.killed && /не прервался/.test(d3.result.summary) && d4.ok && /total: 1\/1/.test(d4.result.summary);
+  // tos4: настоящий await в слотах (документ под asyncio.run), срок слота в таком документе работает как в обычном
+  const d5 = await M.runDoc('!init: TIMEOUT=0.5, strict=false\n!def async w()\n    import asyncio\n    await asyncio.sleep(0.01)\n    return 1\n!table: a\n| 1 | `!?(await w()) == 1` |\n!table: b\n| 1 | `!?(lambda: all(1 for _ in iter(int, 1)))()` |\n!table: c\n| 1 | `!?3 == 3` |\n');
+  const c8 = d5.ok && /\[a\] passed 1\/1/.test(d5.result.summary) && /timeout >0\.5s/.test(d5.result.summary) && /\[c\] passed 1\/1/.test(d5.result.summary);
+  console.log((c8 ? 'OK   ' : 'FAIL ') + `настоящий await в слоте и срок слота в том же документе: ${d5.ok ? d5.result.summary.split('\n').join(' | ') : d5.error}`);
   console.log((c7 ? 'OK   ' : 'FAIL ') + `слот висит внутри C: ${d3.ok ? d3.result.summary.split('\n')[0] : d3.error}; новая машина: ${d4.ok ? d4.result.summary.split('\n')[0] : d4.error}`);
-  return ok && c1 && c2 && c3 && c4 && c5 && c6 && c7;
+  return ok && c1 && c2 && c3 && c4 && c5 && c6 && c7 && c8;
 }
 
 // tos3 на воркере mach 0.4.6: хранилище сайта не принимает запись — окно говорит, что файлы не сохранены, и снимает
@@ -434,7 +397,7 @@ async function vosUnsaved(ok) {
   const flag = path.join(require('os').tmpdir(), 'tos-store-fail-' + process.pid);
   process.env.VOS_STORE_FAIL = flag;
   const Z = tab('vosu', 'https://vosu.example/chat', '<!doctype html><body><form><textarea></textarea></form></body>');
-  Z.__TAMPEROS_TEST__ = true; Z.GM_setValue('tos.vos', true);
+  Z.__TAMPEROS_TEST__ = true;
   runUserscript(Z, USER);
   const M = Z.__tamperos_k.MACH, T = Z.__tamperos;
   const a = await M.cmd('echo один > u.txt');
@@ -880,6 +843,40 @@ async function lazyKernel(ok) {
   return ok && c1 && c2 && c3;
 }
 
+// tos4: кнопку отправки сайта «подставка» не узнала (без подписи), а запрос модели после «Начать» пошёл — петля не ждёт
+// вечно: ход считается, ответ с документом прогоняется, стартовый промпт уйдёт со следующим сообщением.
+async function attachUnknownBtn(ok) {
+  const X = tab('nolabel', 'https://nolabel.example/chat', '<!doctype html><body><div class="feed"></div><div><textarea id="in"></textarea><span class="go">·</span></div></body>');
+  X.__TAMPEROS_TEST__ = true; X.TextDecoder = TextDecoder;
+  X.fetch = async () => { const enc = new TextEncoder(), text = '```\n!table: n\n| 1 | `!?6 * 7 == 42` |\n```';
+    const body = new ReadableStream({ async start(ctl) { for (let i = 0; i < text.length; i += 10) { ctl.enqueue(enc.encode('data: ' + JSON.stringify({ choices: [{ delta: { content: text.slice(i, i + 10) } }] }) + '\n\n')); await new Promise((q) => setTimeout(q, 2)); } ctl.enqueue(enc.encode('data: [DONE]\n\n')); ctl.close(); } });
+    return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } }); };
+  runUserscript(X, USER);
+  const L = X.__tamperos_tl, ta = X.document.getElementById('in');
+  X.document.querySelector('.go').addEventListener('click', async () => { ta.value = ''; const r = await X.fetch('https://api.nolabel.example/v1/chat', { method: 'POST' }); const rd = r.body.getReader(); while (!(await rd.read()).done); });
+  L.tl.mode = 'attach'; L.tlStart();
+  ta.value = 'цель'; X.document.querySelector('.go').click();
+  for (let i = 0; i < 60 && !L.tl.pending; i++) await new Promise((q) => setTimeout(q, 300));
+  const d = X.__tamperos.diagText();
+  const c1 = /📊 total: 1\/1/.test(L.tl.pending || '') && /ушло без стартового промпта \(кнопку отправки не узнал/.test(d) && L.tl.preamble === true;
+  console.log((c1 ? 'OK   ' : 'FAIL ') + `кнопку отправки не узнал, но запрос модели пошёл: ход засчитан, документ прогнан, стартовый промпт ждёт следующего сообщения (${L.tl.status})`);
+  L.tlStop('конец теста');
+  return ok && c1;
+}
+
+// tos4: на странице уже работает другая ТамперОС (tos3 под другим именем запустилась раньше) — tos4 не встаёт рядом
+async function otherCopy(ok) {
+  const X = tab('other', 'https://other.example/', '<!doctype html><body><pre><code>!table: t\n| 1 | `!?1 == 1` |</code></pre></body>');
+  X.__TAMPEROS_TEST__ = true;
+  X.__tamperos_on = 'tos4 0.6.0';   // метка копии, что запустилась раньше (обёрнутый fetch tos3 в jsdom не проверить: окно теста связывает функции)
+  globalThis.__menu = {};
+  runUserscript(X, USER);
+  await new Promise((q) => setTimeout(q, 600));
+  const c1 = !X.__tamperos && X.document.querySelectorAll('.tos-box').length === 0 && Object.keys(globalThis.__menu).some((k) => /tos4 не запущена: на странице уже есть tos4 0\.6\.0/.test(k));
+  console.log((c1 ? 'OK   ' : 'FAIL ') + 'на странице уже есть другая ТамперОС: tos4 не запустилась, в меню строка об этом');
+  return ok && c1;
+}
+
 // 0.5.11: «что разрешает сайт» в диагностике — живые пробы по нажатию «диагностика» (его вопрос 2027-01-02).
 async function sitePerms(ok) {
   const run = async (name, net) => {
@@ -901,12 +898,12 @@ async function sitePerms(ok) {
   console.log((c1 ? 'OK   ' : 'FAIL ') + `без нажатия проб нет (${a.before}); по «диагностика» отчёт сразу, пробы дописываются («проверяю…»)`);
   const A = sec(a.full);
   const c2 = /пробы готовы/.test(a.st) && a.probes === 1 && /воркер из blob: да/.test(A) && /WebAssembly в воркере: да/.test(A) && /eval в воркере: да/.test(A) && /new Function в воркере: да/.test(A) &&
-    /fetch с cdn\.jsdelivr\.net .*: да: HTTP 200/.test(A) && /importScripts с cdn\.jsdelivr\.net .*: да/.test(A) && /IndexedDB в воркере .*: да: открыть, записать, прочитать, удалить/.test(A) &&
+    /fetch с cdn\.jsdelivr\.net .*: да: HTTP 200/.test(A) && !/importScripts/.test(A) && /eval в воркере: да \(машине vos\.js не нужен\)/.test(A) && /IndexedDB в воркере .*: да: открыть, записать, прочитать, удалить/.test(A) &&
     /crossOriginIsolated: нет; SharedArrayBuffer: /.test(A) && /CSP в meta страницы: script-src 'self' blob:; connect-src 'self'/.test(A);
   console.log((c2 ? 'OK   ' : 'FAIL ') + 'сеть пускает: все пробы «да», meta CSP показан:\n' + A.split('\n').map((l) => '    ' + l).join('\n'));
   const b = await run('permcsp', 'csp');
   const B = sec(b.full);
-  const c3 = /fetch с cdn\.jsdelivr\.net .*: нет: TypeError: Failed to fetch/.test(B) && /importScripts с cdn\.jsdelivr\.net .*: нет: NetworkError: .*failed to load/.test(B) && /WebAssembly в воркере: да/.test(B);
+  const c3 = /fetch с cdn\.jsdelivr\.net .*: нет: TypeError: Failed to fetch.*без этого машина не поднимется/.test(B) && /WebAssembly в воркере: да/.test(B);
   console.log((c3 ? 'OK   ' : 'FAIL ') + 'сеть или CSP не пускают: fetch и importScripts «нет» с причиной, остальное «да»');
   return ok && c1 && c2 && c3;
 }
@@ -986,8 +983,8 @@ async function bootFail(ok) {
   q('.go').click();
   let st = '';
   for (let i = 0; i < 60 && !/💥/.test(st); i++) { await new Promise((r) => setTimeout(r, 250)); st = q('.sum').textContent; }
-  const c1 = /💥 .*не загрузился https:\/\/cdn\.jsdelivr\.net\/pyodide\/v0\.27\.2\/full\/pyodide\.js с хоста cdn\.jsdelivr\.net: .*failed to load/.test(st) &&
-    /CSP сайта .*или в сети; политику сайта скрипт не обходит/.test(st);
+  const c1 = /💥 .*vos\.js не поднялась: не загрузился base\.vwpk с хоста cdn\.jsdelivr\.net \(https:\/\/cdn\.jsdelivr\.net\/gh\/vovach777\/vos\.js@e57ea2a\/mach\/\): запрос не прошёл \(отказ через \d+ мс/.test(st) &&
+    /причина может быть в CSP сайта или в сети, политику сайта скрипт не обходит/.test(st) && !/не найден/.test(st);
   console.log((c1 ? 'OK   ' : 'FAIL ') + 'машина не поднялась: в коробке что не загрузилось, с какого хоста и что причина в CSP или сети:\n    ' + st);
   const c2 = c0 && !q('.ca').hidden && q('.cs').hidden;
   let wt = 0;
@@ -996,11 +993,11 @@ async function bootFail(ok) {
   q('.ca').click();
   await new Promise((r) => setTimeout(r, 1700));
   const ta = box.querySelector('textarea'), sel = ta ? ta.value.slice(ta.selectionStart, ta.selectionEnd) : '';
-  const c3 = wt === 1 && /💥 прогон не удался: Pyodide не поднялся/.test(sel) && /\nисточник: DOM/.test(sel) && /— что мост отправил —\n\[источник: DOM[^\]]*\]\n!table: t\n\| 1 \| `!\?1 == 1` \|/.test(sel);
+  const c3 = wt === 1 && /💥 прогон не удался: .*vos\.js не поднялась/.test(sel) && /\nисточник: DOM/.test(sel) && /— что мост отправил —\n\[источник: DOM[^\]]*\]\n!table: t\n\| 1 \| `!\?1 == 1` \|/.test(sel);
   Object.defineProperty(P.navigator, 'clipboard', { configurable: true, value: { writeText: (t) => { wt++; P.__clip = t; return Promise.resolve(); } } });
   q('.ca').click();
   await new Promise((r) => setTimeout(r, 50));
-  const c4 = /^💥 прогон не удался: Pyodide не поднялся/.test(P.__clip || '') && /!table: t/.test(P.__clip || '');
+  const c4 = /^💥 прогон не удался: .*vos\.js не поднялась/.test(P.__clip || '') && /!table: t/.test(P.__clip || '');
   console.log((c2 && c3 && c4 ? 'OK   ' : 'FAIL ') + `после сбоя «копировать всё» видна (до прогона скрыта, «сводка» скрыта), буфер отказал — текст выделен (${sel.length} симв.), буфер работает — скопировано ошибка + документ`);
   return ok && c1 && c2 && c3 && c4;
 }
@@ -1153,7 +1150,7 @@ async function lossySite(ok) {
       console.log(det.split('\n').slice(0, 3).join('\n') + '\n…');
       // --- диагностика, анализ страницы, сохранение в /home, запись изменений ---
       const diag = t.diagText();
-      const c1 = /машина Pyodide на этой странице: готова/.test(diag) && /поле ввода \[общий\]: /.test(diag) && /ТВП-петля: выкл/.test(diag) && !/tos\.(lock|hb|req|res)/.test(diag);
+      const c1 = /машина vos\.js \(sh, tcc, Python\): готова/.test(diag) && !/Pyodide/.test(diag) && /поле ввода \[общий\]: /.test(diag) && /ТВП-петля: выкл/.test(diag) && !/tos\.(lock|hb|req|res)/.test(diag);
       console.log((c1 ? 'OK   ' : 'FAIL ') + 'диагностика: машина этой страницы готова, поле ввода, петля; следов канала между вкладками нет'); ok = ok && c1;
       const page = await t.pageText();
       const c2 = /документ 2:/.test(page) && /отправка == Copy: да/.test(page) && /область чата:/.test(page);
@@ -1164,7 +1161,7 @@ async function lossySite(ok) {
       for (let k = 0; k < 40 && !/сохранено/.test(rq('.rst').textContent); k++) await new Promise((r) => setTimeout(r, 250));
       const savedMsg = rq('.rst').textContent;
       await new Promise((r) => setTimeout(r, 1500));
-      const files = JSON.stringify((await C.__tamperos_k.kCall({ k: 'ls' })).files);
+      const files = JSON.stringify((await C.__tamperos_k.MACH.ls()).files);
       const c3 = /сохранено: \/home\/tamperos-diag\//.test(savedMsg) && /tamperos-diag\//.test(files);
       console.log((c3 ? 'OK   ' : 'FAIL ') + 'сохранение в /home машины: ' + savedMsg); ok = ok && c3;
       // ответ «дописывается кусками»: два блока под одним сообщением + кнопка «Продолжить»
@@ -1202,6 +1199,8 @@ async function lossySite(ok) {
       ok = (await bootFail(ok));
       ok = (await cohereLoop(ok));
       ok = (await sitePerms(ok));
+      ok = (await attachUnknownBtn(ok));
+      ok = (await otherCopy(ok));
       console.log(ok ? 'E2E OK' : 'E2E FAIL');
       process.exit(ok ? 0 : 1);
     }

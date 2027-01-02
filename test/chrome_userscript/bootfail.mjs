@@ -4,14 +4,14 @@
 import puppeteer from 'puppeteer-core';
 import { spawn } from 'child_process';
 const PORT = 8793, O = `http://127.0.0.1:${PORT}`;
-const srv = spawn('node', ['serve.cjs', String(PORT), process.argv[2]], { stdio: 'inherit' });
+const srv = spawn('node', ['serve.cjs', String(PORT), process.argv[2], 'raw'], { stdio: 'inherit' });
 await new Promise((r) => setTimeout(r, 400));
 const br = await puppeteer.launch({ executablePath: '/tmp/chromium', args: ['--no-sandbox', '--headless=new', '--disable-gpu'] });
 let ok = true; const t = (name, c, extra) => { console.log((c ? 'OK   ' : 'FAIL ') + name + (extra ? ':\n    ' + extra : '')); ok = ok && c; };
 const p = await br.newPage();
 await p.setRequestInterception(true);
 p.on('request', async (q) => {
-  if (q.url().endsWith('/gm.js')) { const s = await (await fetch(q.url())).text(); return q.respond({ status: 200, contentType: 'text/javascript', body: s.replace("GM_setValue('tos.vos', true);", "GM_setValue('tos.vos', false);") }); }
+  if (q.url().endsWith('/gm.js')) { const s = await (await fetch(q.url())).text(); return q.respond({ status: 200, contentType: 'text/javascript', body: s }); }
   q.continue();
 });
 p.on('console', (m) => { const s = m.text(); if (/Refused|Content Security/.test(s)) console.log('   [console] ' + s.slice(0, 200)); });
@@ -28,7 +28,7 @@ const r = await p.evaluate(async () => {
   box.querySelector('.ca').click(); await new Promise((q) => setTimeout(q, 100));
   return { hid0, sum: box.querySelector('.sum').textContent, ca: !box.querySelector('.ca').hidden, cs: !box.querySelector('.cs').hidden, clip };
 });
-t('CSP сайта не пускает cdn.jsdelivr.net: в коробке что не загрузилось и откуда', /💥 Pyodide не поднялся: не загрузился https:\/\/cdn\.jsdelivr\.net\/pyodide\/v0\.27\.2\/full\/pyodide\.js с хоста cdn\.jsdelivr\.net/.test(r.sum) && /CSP/.test(r.sum), r.sum);
+t('CSP сайта не пускает cdn.jsdelivr.net: в коробке что не загрузилось и откуда, а не «не найден base.vwpk»', /💥 .*vos\.js не поднялась: не загрузился base\.vwpk с хоста cdn\.jsdelivr\.net .*запрос не прошёл \(отказ через \d+ мс: так быстро обычно отказывает CSP страницы/.test(r.sum) && /CSP сайта или в сети/.test(r.sum) && !/не найден/.test(r.sum), r.sum);
 t('«копировать всё» после сбоя есть, копирует ошибку и документ', r.hid0 && r.ca && !r.cs && /^💥 прогон не удался/.test(r.clip || '') && /!table: t/.test(r.clip || ''), JSON.stringify((r.clip || '').slice(0, 160)));
 console.log(ok ? 'BOOTFAIL OK' : 'BOOTFAIL FAIL');
 await br.close(); srv.kill(); process.exit(ok ? 0 : 1);

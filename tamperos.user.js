@@ -1,17 +1,15 @@
 // ==UserScript==
 // @name         ТамперОС
 // @namespace    tamperos
-// @version      0.5.11
-// @description  Харнесс в браузере: своя машина (Pyodide) прямо на странице чата; находит ТВП в ответах, гоняет и петлёй отдаёт результат модели.
+// @version      0.6.0
+// @description  Харнесс в браузере (tos4): своя машина vos.js (sh, tcc, CPython в WebAssembly) прямо на странице чата; находит ТВП в ответах, гоняет и петлёй отдаёт результат модели.
 // @match        *://*/*
 // @noframes
 // @run-at       document-start
-// @downloadURL  https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos3/tamperos.user.js
-// @updateURL    https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos3/tamperos.user.js
-// @resource     worker  https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos3/worker.js
-// @resource     runner  https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos3/runner_tamperos.py
-// @resource     hxzip   https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos3/hxbrowser.zip
-// @resource     vosworker https://cdn.jsdelivr.net/gh/vovach777/vos.js@cd76450/mach/machworker.js
+// @downloadURL  https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos4/tamperos.user.js
+// @updateURL    https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos4/tamperos.user.js
+// @resource     runner  https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos4/runner_tamperos.py
+// @resource     vosworker https://cdn.jsdelivr.net/gh/vovach777/vos.js@e57ea2a/mach/machworker.js
 // @grant        GM_setValue
 // @grant        GM_getValue
 // @grant        GM_deleteValue
@@ -24,7 +22,9 @@
 // @grant        unsafeWindow
 // ==/UserScript==
 //
-// Одна страница чата — один скрипт — своя машина (Pyodide в воркере) прямо в окружении этой страницы.
+// Одна страница чата — один скрипт — своя машина vos.js (воркер mach: BusyBox sh, tcc, CPython 3.12) прямо в окружении
+// этой страницы. tos4 — та же ТамперОС, что tos3, но без Pyodide: одна машина. Имя и namespace как у tos3, поэтому
+// установка tos4 заменяет tos3 в Tampermonkey (и наоборот), настройки сайтов (tos.*) остаются общими.
 // GitHub нужен только для обновлений скрипта и его ресурсов (@updateURL/@resource на raw.githubusercontent.com).
 // В хранилище Tampermonkey: tos.auto {<host>: true} — сайты с авто-прогоном; tos.win.<host>, tos.tl.<host>, tos.hx.<host>.
 (function () {
@@ -195,6 +195,7 @@
   }
   function installCapture() {
     const W = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+    W.__tamperos_on = 'tos4 ' + VERSION;
     const how = [];
     try {
       const orig = W.fetch;
@@ -277,6 +278,14 @@
   }
 
   L(`старт v${VERSION}`);
+  // Другая копия ТамперОС уже на этой странице (tos3 под другим именем запустилась раньше: её fetch обёрнут): tos4 не
+  // встаёт рядом — два окна и две «подставки» дописывали бы одно поле. Наоборот (tos4 первой) tos3 этого не проверяет.
+  const OTHER = (() => { try { const W = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window; return W.__tamperos_on || (W.fetch && W.fetch.__tos ? 'ТамперОС без метки (tos3?)' : ''); } catch (_) { return ''; } })();
+  if (OTHER) {
+    L(`на странице уже работает другая ТамперОС (${OTHER}) — эта копия (tos4) не запускается`);
+    try { GM_registerMenuCommand(`ТамперОС tos4 не запущена: на странице уже есть ${OTHER}. Оставь в Tampermonkey одну`, () => {}); } catch (_) {}
+    return;
+  }
   installCapture();
   const whenReady = (f) => (document.readyState === 'loading' ? document.addEventListener('DOMContentLoaded', f, {once: true}) : f());
   whenReady(() => bridge());
@@ -322,147 +331,60 @@
     });
     GM_registerMenuCommand('ТамперОС: запись изменений страницы', () => { showPanel('diag', {probe: false}); startRec(); });
 
-    // ---------- машина: Pyodide в воркере прямо на этой странице ----------
-    // Одна страница чата — один скрипт — своя машина в окружении этой страницы. Никаких вкладок и каналов
-    // между ними. Воркер = worker.js из @resource скрипта (blob-адрес), Pyodide он тянет с cdn.jsdelivr.net,
-    // runner_tamperos.py и hxbrowser.zip тоже из @resource. /home — IndexedDB этого сайта (IDBFS), syncfs после
-    // каждой операции. Таймаут слота = воркер останавливается и поднимается заново (переменные ядра теряются).
-    // Машина поднимается только по первому запросу (▶, «Начать», вкладка «машина»): на обычных сайтах её нет.
-    const K = {w: null, state: 'не запущена', info: {}, seq: 0, waiting: new Map(), slot: null, slotTimer: null, ready: null, err: '', boots: 0, ib: null};
-    // Прерывание шага: если страница сама изолирована (crossOriginIsolated — заголовки COOP/COEP сайта), слот
-    // прерывается через SharedArrayBuffer (KeyboardInterrupt, ядро живёт). Иначе таймаут = перезапуск воркера.
+    // ---------- машина этой страницы: vos.js (tos4 — одна машина, Pyodide нет) ----------
     // Изоляцию скрипт себе не добывает (никаких сервис-воркеров и внешних страниц): только если она уже есть.
     const isolated = () => { try { return !!(self.crossOriginIsolated || (typeof unsafeWindow !== 'undefined' && unsafeWindow.crossOriginIsolated)); } catch (_) { return false; } };
-    const kMode = () => (K.ib ? 'прерывание шага' : 'таймаут = перезапуск');
-    const kSay = (s, extra) => { K.state = s; Object.assign(K.info, extra || {}); L('машина: ' + s); wantRender(); };
     function res(name) { try { return GM_getResourceText(name); } catch (e) { return null; } }
-    async function resBuf(name) {
-      const u = GM_getResourceURL(name);
-      if (!u) throw new Error('нет ресурса ' + name);
-      const m = /^data:[^,]*;base64,(.*)$/.exec(u);       // data: разбираем сами: fetch(data:) может запретить CSP сайта
-      if (m) { const b = atob(m[1]), a = new Uint8Array(b.length); for (let i = 0; i < b.length; i++) a[i] = b.charCodeAt(i); return a.buffer; }
-      return (await fetch(u)).arrayBuffer();
-    }
     // Отказ загрузки машины за доли секунды — обычно запрет страницы (CSP), а не сеть: время отказа пишем в ошибку.
     const fastNote = (ms) => ` (отказ через ${ms} мс${ms < 300 ? ': так быстро обычно отказывает CSP страницы, а не сеть' : ''})`;
-    function kStart() {
-      if (K.ready) return K.ready;
-      K.boots++;
-      const kT0 = Date.now();
-      K.ready = (async () => {
-        kSay('загрузка…');
-        const src = res('worker'), runner = res('runner');
-        if (!src || !runner) throw new Error('у скрипта нет ресурсов worker/runner (переустанови скрипт по ссылке)');
-        let hxzip = null;
-        try { hxzip = await resBuf('hxzip'); } catch (e) { L('hxbrowser.zip из ресурсов скрипта не прочитался: ' + e + ' — воркер попробует сам; без него не работает только вкладка hx v3'); }
-        const url = URL.createObjectURL(new Blob([src], {type: 'text/javascript'}));
-        let w;
-        try { w = new Worker(url); }
-        catch (e) {
-          try { w = new (unsafeWindow.Worker)(url); }
-          catch (e2) { throw new Error(`сайт не дал запустить воркер: ${e2.message || e.message} (обычно это CSP сайта: worker-src/script-src без blob:)`); }
-        }
-        K.w = w;
-        return new Promise((resolve, reject) => {
-          const t = setTimeout(() => reject(new Error('Pyodide не поднялся за 120 с (сеть до cdn.jsdelivr.net или CSP сайта: connect-src/script-src)')), 120000);
-          w.onerror = (e) => { clearTimeout(t); reject(new Error('воркер упал: ' + (e.message || 'ошибка загрузки') + ' — похоже, сайт (CSP) не пускает cdn.jsdelivr.net')); };
-          w.onmessage = (e) => {
-            const m = e.data;
-            if (m.k === 'ready') { clearTimeout(t); w.onmessage = onWorker; kSay('готова', {version: m.version}); resolve(true); return; }
-            if (m.k === 'bootfail') { clearTimeout(t); reject(new Error('Pyodide не поднялся: ' + m.error + (m.csp && m.csp.length ? '' : ' — причина может быть в CSP сайта (script-src/connect-src для cdn.jsdelivr.net) или в сети; политику сайта скрипт не обходит'))); }
-          };
-          try { K.ib = isolated() && typeof SharedArrayBuffer === 'function' ? new Int32Array(new SharedArrayBuffer(4)) : null; } catch (_) { K.ib = null; }
-          L(`машина: режим ${kMode()} (crossOriginIsolated=${isolated()})`);
-          w.postMessage({k: 'init', runner, hxzip, ib: K.ib ? K.ib.buffer : undefined}, hxzip ? [hxzip] : []);
-        });
-      })().catch((e) => {
-        if (/не поднялся: /.test(e.message) && !/отказ через/.test(e.message)) e = new Error(e.message + fastNote(Date.now() - kT0));
-        K.ready = null; K.err = e.message; if (K.w) { K.w.terminate(); K.w = null; } kSay('ошибка: ' + e.message); throw e;
-      });
-      return K.ready;
-    }
-    function onWorker(e) {
-      const m = e.data;
-      if (m.k === 'slot') {
-        K.slot = m; clearTimeout(K.slotTimer);
-        K.slotTimer = setTimeout(() => {
-          if (K.ib) { Atomics.store(K.ib, 0, 2); K.slotTimer = setTimeout(kRestart, 1000); }   // SIGINT; не дошло за 1 с — перезапуск
-          else kRestart();
-        }, m.t * 1000);
-        return;
-      }
-      if (m.k === 'slotend') { clearTimeout(K.slotTimer); K.slot = null; return; }
-      const cb = K.waiting.get(m.id);
-      if (cb) { K.waiting.delete(m.id); cb(m); }
-      if (!K.waiting.size && K.state === 'считает…') kSay('готова');
-    }
-    function kRestart() {
-      const s = K.slot; K.slot = null;
-      L(`таймаут слота ${s ? `[${s.table}] строка ${s.n}, >${s.t}s` : ''}: воркер остановлен, поднимаю новый`);
-      if (K.w) K.w.terminate();
-      K.w = null; K.ready = null;
-      for (const [id, cb] of K.waiting) cb({k: 'killed', id, slot: s});
-      K.waiting.clear();
-      kSay('перезапуск после таймаута (переменные ядра потеряны)');
-      kStart().catch(() => {});
-    }
-    async function kCall(msg, transfer) {
-      await kStart();
-      return new Promise((resolve) => {
-        const id = ++K.seq; K.waiting.set(id, resolve);
-        if (K.state === 'готова') kSay('считает…');
-        K.w.postMessage({...msg, id}, transfer || []);
-      });
-    }
-    // Запрос к машине этой страницы: {ok, result|error}.
+    // Запрос к машине этой страницы: {ok, result|error}. Петля, кнопки ▶ и отчёты ходят только сюда и в MACH.
+    let tvpQ = Promise.resolve();
     async function request(kind, doc, say, extra) {
       try {
-        if (!K.w) say && say('поднимаю машину (Pyodide, первый раз ~10–30 с)…');
+        if (!V.w) say && say('поднимаю машину vos.js (первый раз качает BusyBox, tcc и Python, около 15 МБ)…');
         if (kind === 'tvp') {
-          const r = await kCall({k: 'tvp', doc});
+          // Документы — в машину по одному: воркер mach (0.4.9, 0.4.10) на два одновременных tvp отдаёт первому
+          // результат второго (пример у hx). Pyodide в tos3 и так считал по одному.
+          const prev = tvpQ; let done; tvpQ = new Promise((q) => { done = q; });
+          await prev;
+          let r; try { r = await vCall({k: 'tvp', doc: String(doc)}, null, 600); } finally { done(); }
           if (r.k === 'done') return {ok: true, result: {summary: r.summary, results: r.results, journal: r.journal}};
           if (r.k === 'killed') {
             const s = r.slot || {};
-            return {ok: true, result: {summary: `⏱ [${s.table}] строка ${s.n}: timeout >${s.t}s — таймаут останавливает воркер, ` +
-              `остаток прогона потерян\n📊 total: прогон прерван`, results: [], journal: '', killed: true}};
+            return {ok: true, result: {summary: `⏱ [${s.table}] строка ${s.n}: timeout >${s.t}s — слот не прервался, машина остановлена, ` +
+              `переменные Python пропали, файлы — как после последней законченной команды\n📊 total: прогон прерван`, results: [], journal: '', killed: true}};
           }
           return {ok: false, error: 'машина: ' + r.error};
         }
         if (kind === 'save') {
           const clean = String(extra.path || 'tamperos-diag/note.txt').replace(/^\/+/, '');
           if (clean.split('/').includes('..')) throw new Error('плохой путь ' + extra.path);
-          const data = new TextEncoder().encode(String(doc)).buffer;
-          const r = await kCall({k: 'put', files: [{path: clean, data}]}, [data]);
+          const dir = clean.includes('/') ? clean.slice(0, clean.lastIndexOf('/')) : '';
+          if (dir) await vCall({k: 'cmd', line: 'mkdir -p ' + JSON.stringify('/home/' + dir)});
+          const r = await vCall({k: 'write', path: '/home/' + clean, data: new TextEncoder().encode(String(doc))});
           if (r.k !== 'done') throw new Error(r.error || 'не записалось');
           return {ok: true, result: {summary: 'сохранено: /home/' + clean, results: [], journal: ''}};
         }
-        if (kind === 'hx') {
-          const a = extra.hx || {};
-          const r = await kCall({k: 'hx', op: a.op, sid: a.sid, goal: a.goal, reply: a.reply, text: a.text, contract: a.contract, again: a.again});
-          if (r.k === 'done') return {ok: true, result: {summary: 'hx ' + a.op, hx: r.hx}};
-          if (r.k === 'killed') return {ok: true, result: {summary: 'hx: шаг остановлен по таймауту', hx: {kind: 'killed'}}};
-          return {ok: false, error: r.error || 'hx не ответил'};
-        }
+        if (kind === 'hx') return {ok: false, error: 'hx v3 в tos4 нет: он работает на Pyodide (ветка tos3)'};
         throw new Error('неизвестный вид запроса ' + kind);
       } catch (e) { return {ok: false, error: e.message || String(e)}; }
     }
-    // ---------- машина vos.js (tos3): sh из BusyBox и tcc в WebAssembly, свой воркер на странице ----------
-    // Выключена по умолчанию (меню «ТамперОС: машина vos.js…»), пока её не проверили на живых сайтах. Воркер — mach 0.4.6
-    // из vos.js (один файл, без eval), пакеты — с jsDelivr по закреплённым коммитам vos.js и vos-packages (Python отдельно).
+
+    // ---------- машина vos.js: sh из BusyBox, tcc и CPython в WebAssembly, свой воркер на странице ----------
+    // Единственная машина tos4. Воркер — mach 0.4.10 из vos.js (один файл, без eval), пакеты — с jsDelivr по
+    // закреплённым коммитам vos.js и vos-packages (Python отдельно).
     // Файлы машины (/home) живут в хранилище сайта (IndexedDB страницы, init{store}): переживают F5 и убитый воркер.
     // Две вкладки одного сайта сливают изменения; правка одного файла в обеих — конфликт: здесь остаётся своя
-    // версия, чужая ложится рядом как «имя.conflict», и окно об этом говорит (V.files). Файлы vos.js —
-    // с jsDelivr по закреплённому коммиту (тот же хост, что у Pyodide). Её файлы живут в памяти воркера: F5 их стирает.
-    const VOS_BASE = 'https://cdn.jsdelivr.net/gh/vovach777/vos.js@cd76450/mach/';
+    // версия, чужая ложится рядом как «имя.conflict», и окно об этом говорит (V.files).
+    const VOS_BASE = 'https://cdn.jsdelivr.net/gh/vovach777/vos.js@e57ea2a/mach/';   // тот же коммит, что @resource vosworker
     const VOS_PY = 'https://cdn.jsdelivr.net/gh/vovach777/vos-packages@a76e85c/python3/3.12.8-3/python3.vwpk';
     // IndexedDB и так своя у каждого сайта (воркер живёт на странице сайта); имя с хостом — чтобы было видно, чьё это.
     const VOS_STORE = 'tamperos:' + location.host;
 
     // ---------- что разрешает сайт: живые пробы, только по нажатию «диагностика» ----------
-    // Отдельный пробный воркер из blob (машины не трогаем): WebAssembly, eval, new Function, fetch и importScripts
-    // с cdn.jsdelivr.net (так грузятся vos.js и Pyodide), IndexedDB на своей пробной базе. Каждая проба со сроком,
+    // Отдельный пробный воркер из blob (машину не трогаем): WebAssembly, eval, new Function, fetch с cdn.jsdelivr.net
+    // (так грузятся пакеты vos.js), IndexedDB на своей пробной базе. Каждая проба со сроком,
     // зависшая не держит отчёт. Политику сайта не меняем и не обходим: пробуем то же, что делают машины, и пишем итог.
-    const PYO_JS = 'https://cdn.jsdelivr.net/pyodide/v0.27.2/full/pyodide.js';   // тот же адрес, что PYODIDE_URL в worker.js
     const PR = {at: 0, ms: 0, running: false, r: {}};
     const PROBE_SRC = `// ТамперОС: пробы разрешений сайта (одноразовый воркер, машины не трогает)
 const V = [];
@@ -470,7 +392,7 @@ if (typeof self.addEventListener === 'function') self.addEventListener('security
 const err = (x) => { const t = (((x && x.name) || 'Error') + ': ' + ((x && x.message) || String(x))).replace(/\\s+/g, ' ').trim(); return t.length > 220 ? t.slice(0, 220) + '…' : t; };
 const lim = (p, ms, what) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('нет ответа за ' + ms / 1000 + ' с (' + what + ')')), ms))]);
 self.onmessage = async (e) => {
-  const {fetchUrl, importUrl} = e.data, out = {};
+  const {fetchUrl} = e.data, out = {};
   const put = (k, v) => { out[k] = v; postMessage({k, v}); };
   try { new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])); put('wasm', 'да'); } catch (x) { put('wasm', 'нет: ' + err(x)); }
   try { put('eval', (0, eval)('6*7') === 42 ? 'да' : 'нет: вернул не то'); } catch (x) { put('eval', 'нет: ' + err(x)); }
@@ -500,8 +422,6 @@ self.onmessage = async (e) => {
     catch (x) { put('fetch', 'нет: ' + err(x) + ' (' + (Date.now() - t0) + ' мс)'); }
     clearTimeout(tm); }
   put('v1', V.slice());
-  // importScripts синхронный и может висеть: он последний, остальное уже отправлено
-  { const t0 = Date.now(); try { importScripts(importUrl); put('imp', 'да (' + (Date.now() - t0) + ' мс)'); } catch (x) { put('imp', 'нет: ' + err(x) + ' (' + (Date.now() - t0) + ' мс)'); } }
   await new Promise((r) => setTimeout(r, 30));
   put('v2', V.slice());
   postMessage({k: 'end'});
@@ -513,7 +433,7 @@ self.onmessage = async (e) => {
       const v0 = CSPV.length;
       const pageSide = (async () => {
         r.coi = `crossOriginIsolated: ${isolated() ? 'да' : 'нет'}; SharedArrayBuffer: ${typeof SharedArrayBuffer === 'function' ? 'есть' : 'нет'}` +
-          (isolated() ? ' — шаг Python прерывается без перезапуска' : ' — без изоляции шаг Python не прервать: по сроку машина перезапускается (файлы /home остаются)');
+          (isolated() ? '' : ' (машине vos.js изоляция не нужна: слот прерывается сигналом)');
         try {
           const est = navigator.storage && navigator.storage.estimate ? await Promise.race([navigator.storage.estimate(), new Promise((q) => setTimeout(() => q(null), 3000))]) : undefined;
           r.est = est === undefined ? 'не проверено: navigator.storage.estimate нет' : est === null ? 'не проверено: нет ответа за 3 с' : `занято ${(est.usage / 1048576).toFixed(1)} МБ из ${(est.quota / 1048576).toFixed(0)} МБ`;
@@ -530,7 +450,7 @@ self.onmessage = async (e) => {
         if (!w) { URL.revokeObjectURL(url); up(); return done(); }
         let fin = false;
         const end = (why) => { if (fin) return; fin = true; clearTimeout(tm); try { w.terminate(); } catch (_) {} URL.revokeObjectURL(url);
-          for (const k of ['wasm', 'eval', 'fn', 'idbw', 'fetch', 'imp']) if (!r[k]) r[k] = 'не проверено: ' + why;
+          for (const k of ['wasm', 'eval', 'fn', 'idbw', 'fetch']) if (!r[k]) r[k] = 'не проверено: ' + why;
           up(); done(); };
         const tm = setTimeout(() => end(r.worker ? 'проба не ответила за 15 с' : 'воркер не ответил за 15 с'), 15000);
         w.onerror = (e) => { if (!r.worker) r.worker = 'нет: ' + (e.message || 'воркер не запустился (обычно CSP: worker-src/script-src без blob:)'); end('воркер не запустился'); };
@@ -541,7 +461,7 @@ self.onmessage = async (e) => {
           if (m.k === 'v1' || m.k === 'v2') r.wv = m.v; else r[m.k] = m.v;
           up();
         };
-        w.postMessage({fetchUrl: VOS_BASE + 'packages/base.vwpk', importUrl: PYO_JS});
+        w.postMessage({fetchUrl: VOS_BASE + 'packages/base.vwpk'});
       });
       PR.running = Promise.all([pageSide, workerSide]).then(() => {
         PR.ms = Date.now() - t0; r.pv = CSPV.slice(v0).map((x) => `${x.dir} запретил ${x.uri}`); PR.running = false; up();
@@ -558,11 +478,10 @@ self.onmessage = async (e) => {
       return [`— что разрешает сайт (живые пробы ${new Date(PR.at).toISOString().slice(11, 19)}${PR.running ? ', идут…' : `, ${PR.ms} мс`}) —`,
         `воркер из blob: ${q(r.worker)}`,
         `WebAssembly в воркере: ${q(r.wasm)}${/^нет/.test(r.wasm || '') ? ' — без этого не работает ни одна машина (нужен \'wasm-unsafe-eval\' в script-src)' : ''}`,
-        `eval в воркере: ${q(r.eval)}`,
-        `new Function в воркере: ${q(r.fn)}`,
-        `fetch с ${hostOf(VOS_BASE)} (так грузится vos.js, connect-src): ${q(r.fetch)}`,
-        `importScripts с ${hostOf(PYO_JS)} (так грузится Pyodide, script-src): ${q(r.imp)}`,
-        `IndexedDB в воркере (файлы машин): ${q(r.idbw)}`,
+        `eval в воркере: ${q(r.eval)} (машине vos.js не нужен)`,
+        `new Function в воркере: ${q(r.fn)} (машине vos.js не нужен)`,
+        `fetch с ${hostOf(VOS_BASE)} (так грузятся пакеты машины, connect-src): ${q(r.fetch)}${/^нет/.test(r.fetch || '') ? ' — без этого машина не поднимется' : ''}`,
+        `IndexedDB в воркере (файлы /home машины): ${q(r.idbw)}`,
         `хранилище сайта: ${q(r.est)}`,
         q(r.coi),
         `CSP в meta страницы: ${q(r.meta)}`,
@@ -570,13 +489,8 @@ self.onmessage = async (e) => {
         ...(old.length ? [`нарушения CSP раньше на этой странице: ${[...new Set(old)].slice(-8).join('; ')}`] : [])];
     }
     const VOS_TIMEOUT = 60;
-    const V = {w: null, ready: null, seq: 0, waiting: new Map(), state: 'не запущена', err: '', boots: 0, on: !!GM_getValue('tos.vos', false),
+    const V = {w: null, ready: null, seq: 0, waiting: new Map(), state: 'не запущена', err: '', boots: 0, on: true,
       files: {err: '', conflicts: [], merged: 0, loaded: null}};
-    GM_registerMenuCommand(`ТамперОС: машина vos.js (sh, tcc) — ${V.on ? 'вкл → выкл' : 'выкл → вкл'}`, () => {
-      V.on = !V.on; GM_setValue('tos.vos', V.on);
-      if (!V.on) vStop('выключена');
-      alert(`Машина vos.js ${V.on ? 'включена: команды sh и tcc на этой странице' : 'выключена'}. Меню обновится после F5.`);
-    });
     function vStop(why) {
       if (V.w) V.w.terminate();
       V.w = null; V.ready = null;
@@ -700,62 +614,44 @@ self.onmessage = async (e) => {
           V.w.postMessage({k: 'intr'});
           timer = setTimeout(() => kill(`ячейка дольше ${limit} с и не прервалась (долгая операция внутри C)`), 3000);
         }, limit * 1000);
-        V.waiting.set(id, (m) => { clearTimeout(timer); vFiles(m); resolve(m); });
+        V.waiting.set(id, (m) => { clearTimeout(timer); vFiles(m); if (!V.waiting.size && V.state === 'считает…') { V.state = 'готова'; wantRender(); } resolve(m); });
+        if (V.state === 'готова') { V.state = 'считает…'; wantRender(); }
         V.w.postMessage(Object.assign({}, msg, {id}), transfer || []);
       });
     }
 
-    // Интерфейс машины (tos3): петля говорит с машиной только через MACH, чтобы бэкенд можно было сменить
-    // (сейчас Pyodide в воркере, дальше — vos.js: sh из BusyBox, tcc и CPython над одними файлами).
+    // Интерфейс машины: петля говорит с машиной только через MACH.
     //   runDoc(doc, say) → {ok, result:{summary, results, journal}}   прогнать документ ТВП
-    //   cell(code)       → {ok, out, value} | {ok:false, error}        ячейка Python, неймспейс живёт между ячейками
-    //   cmd(line)        → {ok, out, err, code} | {ok:false, error}    команда shell (в Pyodide её нет)
-    //   write(path, text) / read(path) / ls()                           файлы /home
-    //   stop()                                                          остановить машину (файлы /home остаются)
+    //   cell(code)       → {ok, out, err, value, done}                ячейка Python, переменные живут между ячейками
+    //   cmd(line)        → {ok, out, err, code}                       команда sh (BusyBox), tcc рядом
+    //   write(path, text) / read(path) / ls(path)                      файлы /home (IndexedDB сайта)
+    //   stop()                                                         остановить машину (файлы /home остаются)
+    // MACH.vos — те же cell/cmd/runDoc (имена из tos3, где рядом был Pyodide).
+    const vCellR = (r) => r.k === 'done' ? Object.assign({ok: r.done === 'ok', done: r.done, value: r.value, out: r.out, err: r.err, ms: r.ms, cut: r.cut}, vFileFields(r)) : {ok: false, done: 'error', error: r.error, killed: !!r.killed};
     const MACH = {
-      name: 'pyodide',
-      status: () => ({backend: V.on ? 'pyodide + vos.js' : 'pyodide', state: K.state, mode: K.w ? kMode() : '', boots: K.boots, vos: V.on ? V.state : 'выключена',
+      name: 'vos.js',
+      status: () => ({backend: 'vos.js', state: V.state, boots: V.boots,
         vosFiles: {store: VOS_STORE, unsaved: V.files.err, conflicts: V.files.conflicts.slice(), merged: V.files.merged}}),
       runDoc: (doc, say) => request('tvp', doc, say),
-      async cell(code) {
-        try { const r = await kCall({k: 'py', code: String(code)}); return r.k === 'done' ? {ok: true, out: r.out, value: r.value} : {ok: false, error: r.error || r.k}; }
-        catch (e) { return {ok: false, error: e.message || String(e)}; }
-      },
-      // Команды — в машине vos.js (её файлы отдельно от /home Pyodide, пока у них нет общей файловой системы).
+      async cell(code, opt) { return vCellR(await vCall({k: 'cell', code: String(code)}, null, opt && opt.timeout)); },
       async cmd(line) {
         const r = await vCall({k: 'cmd', line: String(line)});
         return r.k === 'done' ? Object.assign({ok: true, out: r.out, err: r.err, code: r.code, ms: r.ms, cut: r.cut}, vFileFields(r)) : {ok: false, error: r.error};
       },
-      // Ячейки Python в vos.js (CPython 3.12.8 от clang): переменные живут между ячейками, stdout/stderr отдельно,
-      // sh() внутри ячейки видит те же файлы, что cmd(). done: ok | error | interrupted. Ячейки Pyodide (cell) — как были.
       vos: {
-        async cell(code, opt) {
-          const r = await vCall({k: 'cell', code: String(code)}, null, opt && opt.timeout);
-          return r.k === 'done' ? Object.assign({ok: r.done === 'ok', done: r.done, value: r.value, out: r.out, err: r.err, ms: r.ms, cut: r.cut}, vFileFields(r)) : {ok: false, done: 'error', error: r.error, killed: !!r.killed};
-        },
+        cell: (code, opt) => MACH.cell(code, opt),
         cmd: (line) => MACH.cmd(line),
-        // Документ ТВП в python3 машины vos.js (тот же раннер, журнал живёт в ядре). Пока не по умолчанию: петля
-        // гоняет документы в Pyodide.
-        async runDoc(doc) {
-          const r = await vCall({k: 'tvp', doc: String(doc)}, null, 600);
-          if (r.k === 'done') return Object.assign({ok: true, result: {summary: r.summary, results: r.results, journal: r.journal}}, vFileFields(r));
-          if (r.k === 'killed') {
-            const s = r.slot || {};
-            return {ok: true, result: {summary: `⏱ [${s.table}] строка ${s.n}: timeout >${s.t}s — слот не прервался, машина vos.js остановлена, ` +
-              `переменные Python пропали, файлы — как после последней законченной команды\n📊 total: прогон прерван`, results: [], journal: '', killed: true}};
-          }
-          return {ok: false, error: 'машина vos.js: ' + r.error};
-        },
+        async runDoc(doc) { return request('tvp', doc); },
       },
       async write(path, text) { const r = await request('save', text, null, {path}); return r.ok ? {ok: true, path: '/home/' + String(path).replace(/^\/+/, '')} : r; },
       async read(path) {
         const clean = String(path).replace(/^\/+/, '');
         if (clean.split('/').includes('..')) return {ok: false, error: 'плохой путь ' + path};
-        const r = await MACH.cell(`open('/home/' + ${JSON.stringify(clean)}, encoding='utf-8').read()`);
-        return r.ok ? {ok: true, text: r.value} : r;
+        const r = await vCall({k: 'read', path: '/home/' + clean});
+        return r.k === 'done' ? {ok: true, text: r.text} : {ok: false, error: r.error};
       },
-      async ls() { try { const r = await kCall({k: 'ls'}); return r.k === 'done' ? {ok: true, files: r.files} : {ok: false, error: r.error}; } catch (e) { return {ok: false, error: e.message}; } },
-      stop() { if (K.w) K.w.terminate(); K.w = null; K.ready = null; for (const [id, cb] of K.waiting) cb({k: 'killed', id}); K.waiting.clear(); kSay('остановлена'); },
+      async ls(path) { const r = await vCall({k: 'ls', path: path ? '/home/' + String(path).replace(/^\/+/, '') : undefined}); return r.k === 'done' ? {ok: true, files: r.files} : {ok: false, error: r.error}; },
+      stop() { vStop('остановлена'); },
     };
 
     // ---------- поиск ТВП на странице ----------
@@ -1008,8 +904,8 @@ self.onmessage = async (e) => {
       return [
         `ТамперОС диагностика · ${new Date().toISOString()} · ${location.href}`,
         `скрипт: ${typeof GM_info !== 'undefined' ? GM_info.script.version + ' · ' + GM_info.scriptHandler + ' ' + GM_info.version : '?'}`,
-        `vos.js (sh, tcc): ${V.on ? V.state + (V.boots ? ' · запусков ' + V.boots : '') + (V.err ? ' · последняя ошибка: ' + V.err : '') + ` · хранилище ${VOS_STORE}` + (V.files.err ? ' · НЕ СОХРАНЕНО: ' + V.files.err : '') + (V.files.conflicts.length ? ' · конфликтов ' + V.files.conflicts.length : '') + (V.files.merged ? ' · слияний ' + V.files.merged : '') : 'выключена'}`,
-        `машина Pyodide на этой странице: ${K.state} · режим ${K.w ? kMode() : (isolated() ? 'будет прерывание шага' : 'будет таймаут = перезапуск')}${K.info.version ? ' · Pyodide ' + K.info.version : ''}${K.boots ? ' · запусков ' + K.boots : ''}${K.err ? ' · последняя ошибка: ' + K.err : ''}`,
+        `машина vos.js (sh, tcc, Python): ${V.on ? V.state + (V.boots ? ' · запусков ' + V.boots : '') + (V.err ? ' · последняя ошибка: ' + V.err : '') + ` · хранилище ${VOS_STORE}` + (V.files.err ? ' · НЕ СОХРАНЕНО: ' + V.files.err : '') + (V.files.conflicts.length ? ' · конфликтов ' + V.files.conflicts.length : '') + (V.files.merged ? ' · слияний ' + V.files.merged : '') : 'выключена'}`,
+        `crossOriginIsolated: ${isolated() ? 'да' : 'нет'}`,
         ...permsText(),
         `авто-прогон здесь: ${isAuto() ? 'вкл' : 'выкл'}`,
         `перехват: ${capRe ? 'шаблон ' + capRe : 'авто'}; потоков поймано ${CAPS.length}${CAPS.length ? ': ' + CAPS.map((c) => `#${c.id} ${shortUrl(c.url)} ${c.done ? c.bytes + ' байт' : 'идёт'}`).join(', ') : ''}`,
@@ -1416,6 +1312,7 @@ self.onmessage = async (e) => {
     const WKEY = 'tos.win.' + location.host;
     let winGeom = () => {};
     let win = null, wstate = Object.assign({x: null, y: 80, collapsed: false, hidden: false, tab: 'loop', opened: false}, GM_getValue(WKEY, {}));
+    if (wstate.tab === 'hx') wstate.tab = 'loop';   // вкладки hx v3 в tos4 нет (настройки окна общие с tos3)
     const saveW = () => GM_setValue(WKEY, wstate);
     const docBoxes = new Map();   // ключ документа → коробка прогона в окне
     let lastClusters = [];        // документы ТВП со страницы по последнему скану (окно не ищет заново)
@@ -1457,7 +1354,7 @@ self.onmessage = async (e) => {
         .rep button{font:inherit;cursor:pointer;margin:0 4px 4px 0}
         .rep pre{white-space:pre-wrap;margin:4px 0;border:1px solid #8884;padding:4px}
       </style><div class="w"><div class="hd"><span class="v"></span><span class="t">ТамперОС</span><button class="mx" title="развернуть / обычный размер">□</button><button class="min" title="свернуть">_</button><button class="cls" title="спрятать (вернуть: меню Tampermonkey → ТамперОС: окно)">×</button></div>
-        <div class="main"><div class="tabs"><button data-t="loop">ТВП-петля</button><button data-t="streams">потоки</button><button data-t="docs">документы ТВП</button><button data-t="hx">hx v3</button><button data-t="machine">машина</button><button data-t="site">сайт</button><button data-t="sess">сессии</button><button data-t="log">журнал</button><button data-t="rep">отчёты</button></div>
+        <div class="main"><div class="tabs"><button data-t="loop">ТВП-петля</button><button data-t="streams">потоки</button><button data-t="docs">документы ТВП</button><button data-t="machine">машина</button><button data-t="site">сайт</button><button data-t="sess">сессии</button><button data-t="log">журнал</button><button data-t="rep">отчёты</button></div>
         <div class="bd"><div class="p loop"></div><div class="p streams"></div><div class="p docs"></div><div class="p hx"></div><div class="p machine"></div><div class="p site"></div><div class="p sess"></div><pre class="p log"></pre><div class="p rep"></div></div></div></div>`;
       document.documentElement.appendChild(win);
       const $ = (c) => sh.querySelector(c), hd = $('.hd'), wb = $('.w');
@@ -1526,7 +1423,7 @@ self.onmessage = async (e) => {
       sh.querySelectorAll('.tabs button[data-t]').forEach((b) => b.classList.toggle('on', b.dataset.t === wstate.tab));
       sh.querySelectorAll('.p').forEach((p) => { p.style.display = p.classList.contains(wstate.tab) ? '' : 'none'; });
       const sd = streamDocs();
-      sh.querySelector('.t').textContent = `ТамперОС · машина ${K.state}${K.w || K.ready ? ' (' + kMode() + ')' : ''} · перехват: ${capWhat || 'нет'} · потоков ${CAPS.length} · документов ${sd.length + cs.length}` +
+      sh.querySelector('.t').textContent = `ТамперОС · машина ${V.state} · перехват: ${capWhat || 'нет'} · потоков ${CAPS.length} · документов ${sd.length + cs.length}` +
         (V.files.err ? ' · ⚠ файлы vos.js не сохранены' : V.files.conflicts.length ? ` · ⚠ конфликт файлов vos.js: ${V.files.conflicts.length}` : '');
       { const mb = sh.querySelector('.tabs button[data-t="machine"]'); if (mb) mb.textContent = V.files.err || V.files.conflicts.length ? 'машина ⚠' : 'машина'; }
       if (wstate.collapsed) return;
@@ -1882,82 +1779,65 @@ self.onmessage = async (e) => {
       }
     }
 
-    // ---------- вкладка «машина»: состояние, /home (IndexedDB этого сайта), загрузка, zip, консоль ----------
+    // ---------- вкладка «машина»: состояние, /home (IndexedDB этого сайта), загрузка, sh, Python ----------
     let mFilesAt = 0;
     async function mFiles(box) {
-      const r = await kCall({k: 'ls'});
-      const f = r.files || [];
-      box.querySelector('.files').textContent = f.length ? f.map(([p, n]) => `${p}  (${n} б)`).join('\n') : '(пусто)';
+      const r = await MACH.cmd('cd /home && find . -type f | head -300 | while read f; do echo "$(wc -c < "$f") ${f#./}"; done');
+      box.querySelector('.files').textContent = r.ok ? (r.out.trim() ? r.out.trim().split('\n').map((l) => { const i = l.indexOf(' '); return `${l.slice(i + 1)}  (${l.slice(0, i)} б)`; }).join('\n') : '(пусто)') : '💥 ' + r.error;
       mFilesAt = Date.now();
     }
     async function mPut(box, list) {
-      const files = [];
-      for (const f of list) files.push({path: f.webkitRelativePath || f.name, data: await f.arrayBuffer()});
-      const r = await kCall({k: 'put', files}, files.map((f) => f.data));
-      box.querySelector('.ms').textContent = r.k === 'done' ? `загружено файлов: ${r.count}` : 'ошибка: ' + r.error;
+      let n = 0, err = '';
+      for (const f of list) {
+        const r = await request('save', '', null, {path: f.webkitRelativePath || f.name});   // папки по пути
+        if (!r.ok) { err = r.error; break; }
+        const w = await vCall({k: 'write', path: '/home/' + String(f.webkitRelativePath || f.name).replace(/^\/+/, ''), data: new Uint8Array(await f.arrayBuffer())});
+        if (w.k !== 'done') { err = w.error; break; }
+        n++;
+      }
+      box.querySelector('.ms').textContent = err ? `загружено файлов: ${n}, дальше ошибка: ${err}` : `загружено файлов: ${n}`;
       mFiles(box);
     }
     function mPanel(box) {
       if (!box.firstChild) {
-        box.innerHTML = `<div class="ms0"></div><div class="ms1"></div><b>Pyodide</b>
-          <div><button class="up">запустить</button> <button class="rs" title="остановить воркер и поднять заново (переменные ядра пропадут, /home останется)">перезапустить</button>
-          <button class="ls">обновить список</button> <button class="dz">выгрузить /home в zip</button></div>
-          <div>загрузить: <label>файлы <input type="file" class="uf" multiple></label> <label>папку <input type="file" class="ud" webkitdirectory multiple></label> <label>zip <input type="file" class="uz" accept=".zip"></label></div>
-          <pre class="files">(список появится после запуска)</pre>
-          <div><textarea class="code" rows="3" style="width:100%;box-sizing:border-box">import sys, os
+        box.innerHTML = `<div class="ms0"></div>
+          <div><button class="up">запустить</button> <button class="rs" title="остановить воркер и поднять заново (переменные Python пропадут, /home останется)">перезапустить</button>
+          <button class="ls">обновить список</button> <button class="ph" title="файлы /home машины Pyodide из tos3 этого сайта (IndexedDB «/home») скопировать в /home этой машины; своё не затирается">перенести /home из tos3</button></div>
+          <div>загрузить: <label>файлы <input type="file" class="uf" multiple></label> <label>папку <input type="file" class="ud" webkitdirectory multiple></label></div>
+          <pre class="files">(список появится после запуска)</pre><div class="ms"></div>
+          <div><input class="sh" style="width:70%" value="tcc hello.c -o hello && ./hello" placeholder="команда sh"> <button class="shr">выполнить в sh</button></div>
+          <div><textarea class="vpy" rows="3" style="width:100%;box-sizing:border-box">import sys
 print(sys.version)
-os.listdir('.')</textarea><button class="run">выполнить в Pyodide</button></div><pre class="out"></pre><div class="ms"></div>
-          <div class="vos"><b>vos.js</b><br><input class="sh" style="width:70%" value="tcc hello.c -o hello && ./hello" placeholder="команда sh (машина vos.js)"> <button class="shr">выполнить в sh</button>
-          <textarea class="vpy" rows="3" style="width:100%;box-sizing:border-box">import sys
-print(sys.version)
-sh("ls -l")</textarea><button class="vpr">выполнить в Python vos.js</button></div><pre class="vfs" style="color:#e0a040;white-space:pre-wrap"></pre><button class="vfc" hidden>понятно, убрать предупреждения</button><pre class="sho"></pre>`;
-        const $ = (c) => box.querySelector(c), say = (t) => { $('.ms').textContent = (/^💥/.test(t) ? 'Pyodide: ' : '') + t; };
-        $('.up').onclick = () => kStart().then(() => mFiles(box)).catch((e) => say('💥 ' + e.message));
-        $('.rs').onclick = () => { if (K.w) K.w.terminate(); K.w = null; K.ready = null; for (const [id, cb] of K.waiting) cb({k: 'fail', id, error: 'перезапуск'}); K.waiting.clear(); kStart().then(() => mFiles(box)).catch((e) => say('💥 ' + e.message)); };
+sh("ls -l")</textarea><button class="vpr">выполнить в Python</button></div><pre class="vfs" style="color:#e0a040;white-space:pre-wrap"></pre><button class="vfc" hidden>понятно, убрать предупреждения</button><pre class="sho"></pre>`;
+        const $ = (c) => box.querySelector(c), say = (t) => { $('.ms').textContent = t; };
+        $('.up').onclick = () => vStart().then(() => mFiles(box)).catch((e) => say('💥 ' + e.message));
+        $('.rs').onclick = () => { vStop('перезапуск'); vStart().then(() => mFiles(box)).catch((e) => say('💥 ' + e.message)); };
         $('.ls').onclick = () => mFiles(box).catch((e) => say('💥 ' + e.message));
         $('.uf').onchange = (e) => mPut(box, e.target.files);
         $('.ud').onchange = (e) => mPut(box, e.target.files);
-        $('.uz').onchange = async (e) => {
-          const f = e.target.files[0]; if (!f) return;
-          const data = await f.arrayBuffer();
-          const r = await kCall({k: 'unzip', data}, [data]);
-          say(r.k === 'done' ? `распаковано записей: ${r.count}` : 'ошибка zip: ' + r.error); mFiles(box);
-        };
-        $('.dz').onclick = async () => {
-          const r = await kCall({k: 'zip'});
-          if (r.k !== 'done') return say('ошибка zip: ' + r.error);
-          const a = document.createElement('a');
-          a.href = URL.createObjectURL(new Blob([r.data], {type: 'application/zip'}));
-          a.download = `tamperos-home-${location.host}-${new Date().toISOString().slice(0, 10)}.zip`;
-          document.body.appendChild(a); a.click(); a.remove();
-          setTimeout(() => URL.revokeObjectURL(a.href), 10000);
-          say(`zip: ${r.data.byteLength} байт`);
-        };
-        $('.shr').onclick = async () => {
-          $('.sho').textContent = 'выполняю… (первый раз vos.js качает BusyBox и tcc)';
-          if (!V.on) { $('.sho').textContent = 'машина vos.js выключена: меню «ТамперОС: машина vos.js…»'; return; }
-          await vCall({k: 'write', path: 'hello.c', data: new TextEncoder().encode('#include <stdio.h>\nint main(void) { printf("Hello from tcc in this page\\n"); return 0; }\n').buffer}).catch(() => {});
-          const r = await MACH.cmd($('.sh').value);
-          $('.sho').textContent = r.ok ? `${r.out}${r.err ? '[stderr]\n' + r.err : ''}[код ${r.code}, ${r.ms} мс]` : 'vos.js: 💥 ' + r.error;
-        };
-        $('.vpr').onclick = async () => {
-          if (!V.on) { $('.sho').textContent = 'машина vos.js выключена: меню «ТамперОС: машина vos.js…»'; return; }
-          $('.sho').textContent = 'выполняю… (первый раз vos.js качает Python, около 9 МБ)';
-          const r = await MACH.vos.cell($('.vpy').value);
-          $('.sho').textContent = r.error ? 'vos.js: 💥 ' + r.error : `${r.out}${r.err ? '[stderr]\n' + r.err : ''}${r.value != null ? '→ ' + r.value + '\n' : ''}[${r.done}, ${r.ms} мс]`;
-        };
-        $('.vfc').onclick = () => { V.files.conflicts = []; wantRender(); };
-        $('.run').onclick = async () => {
-          const r = await kCall({k: 'py', code: $('.code').value});
-          $('.out').textContent = r.k === 'done' ? (r.out + (r.value ? '→ ' + r.value : '')) : r.k === 'killed' ? '⏱ остановлено' : 'Pyodide: 💥 ' + r.error;
+        $('.ph').onclick = async () => {
+          say('переношу /home из tos3…');
+          const r = await vCall({k: 'importHome'});
+          if (r.k !== 'done') return say('💥 ' + r.error);
+          say(r.exists === false ? 'файлов машины Pyodide (tos3) на этом сайте нет' : `перенесено файлов: ${r.importedCount}, пропущено (уже есть здесь или не файл): ${r.skippedCount}${(r.wal || []).length ? ', базы SQLite в режиме WAL не тронуты: ' + r.wal.join(', ') : ''}`);
           mFiles(box);
         };
+        $('.shr').onclick = async () => {
+          $('.sho').textContent = 'выполняю… (первый раз машина качает BusyBox и tcc)';
+          await vCall({k: 'write', path: '/home/hello.c', data: new TextEncoder().encode('#include <stdio.h>\nint main(void) { printf("Hello from tcc in this page\\n"); return 0; }\n')}).catch(() => {});
+          const r = await MACH.cmd($('.sh').value);
+          $('.sho').textContent = r.ok ? `${r.out}${r.err ? '[stderr]\n' + r.err : ''}[код ${r.code}, ${r.ms} мс]` : '💥 ' + r.error;
+        };
+        $('.vpr').onclick = async () => {
+          $('.sho').textContent = 'выполняю… (первый раз машина качает Python, около 9 МБ)';
+          const r = await MACH.cell($('.vpy').value);
+          $('.sho').textContent = r.error ? '💥 ' + r.error : `${r.out}${r.err ? '[stderr]\n' + r.err : ''}${r.value != null ? '→ ' + r.value + '\n' : ''}[${r.done}, ${r.ms} мс]`;
+        };
+        $('.vfc').onclick = () => { V.files.conflicts = []; wantRender(); };
       }
-      box.querySelector('.ms0').textContent = `машина Pyodide (кнопки ▶ и петля): ${K.state}${K.info.version ? ' · Pyodide ' + K.info.version : ''} · /home хранится в IndexedDB сайта ${location.host}`;
-      box.querySelector('.ms1').textContent = `машина vos.js (sh, tcc): ${V.on ? V.state + (V.state === 'готова' ? ' · её /home тоже в IndexedDB сайта (отдельно от Pyodide)' : '') : 'выключена (меню)'}`;
-      box.querySelector('.vos').hidden = box.querySelector('.sho').hidden = !V.on;
-      { const t = V.on ? vFilesText() : ''; box.querySelector('.vfs').textContent = t; box.querySelector('.vfs').hidden = !t; box.querySelector('.vfc').hidden = !V.files.conflicts.length; }
-      if (K.w && K.state === 'готова' && Date.now() - mFilesAt > 3000) mFiles(box).catch(() => {});
+      box.querySelector('.ms0').textContent = `машина vos.js этой страницы (sh, tcc, Python; кнопки ▶ и петля): ${V.state} · /home хранится в IndexedDB сайта ${location.host}`;
+      { const t = vFilesText(); box.querySelector('.vfs').textContent = t; box.querySelector('.vfs').hidden = !t; box.querySelector('.vfc').hidden = !V.files.conflicts.length; }
+      if (V.w && V.state === 'готова' && Date.now() - mFilesAt > 3000) mFiles(box).catch(() => {});
     }
 
     // ---------- журнал сессий ТВП-петли (как сессии hx): IndexedDB этого сайта, база tamperos, хранилище sessions ----------
@@ -2457,7 +2337,14 @@ sh("ls -l")</textarea><button class="vpr">выполнить в Python vos.js</b
         tlSay('ты написал в чат — петля продолжает, жду ответ модели');
       }
       if (!tl.on || tl.busy || tl.limit || tl.wait || tl.hold) return;
-      if (tl.sentAt === Infinity) { tlSay('жду твоё первое сообщение: стартовый промпт уйдёт вместе с ним'); return; }
+      if (tl.sentAt === Infinity) {
+        // Кнопку отправки сайта не узнали (подставки не было), а запрос модели после «Начать» пошёл: сообщение ушло
+        // без стартового промпта. Ход всё равно считаем, промпт уйдёт со следующим сообщением.
+        const c0 = CAPS.find((c) => c.id > tl.lastCap && !c.service && answerish(c));
+        if (!c0) { tlSay('жду твоё первое сообщение: стартовый промпт уйдёт вместе с ним'); return; }
+        tl.sentAt = c0.t0 - 1;
+        L(`ТВП-петля: твоё сообщение ушло без стартового промпта (кнопку отправки не узнал: «ТамперОС: показать поле ввода и кнопку»), промпт уйдёт со следующим (поток #${c0.id})`);
+      }
       const cs = tlStreams();
       const live = cs.find((c) => !c.done);
       if (live) { tlSay(`жду конца ответа: поток #${live.id} идёт, ${assemble(live).text.length} симв.`); return; }
@@ -2729,7 +2616,7 @@ sh("ls -l")</textarea><button class="vpr">выполнить в Python vos.js</b
 
     function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
     // для тестов
-    if (window.__TAMPEROS_TEST__) window.__tamperos_k = {K, kStart, kCall, request, MACH};
+    if (window.__TAMPEROS_TEST__) window.__tamperos_k = {V, vStart, vCall, request, MACH};
     if (window.__TAMPEROS_TEST__) window.__tamperos_s = {sAll, sMd, getSess: () => sess};
     if (window.__TAMPEROS_TEST__) window.__tamperos_tl = {tl, TLC, tlTakeLast, tlStart, tlStop, tlGoOn, TL_PROMPT, inputsText, sel, selSrc, inputBox, sendBtn, tlPutPending, tlArm};
     if (window.__TAMPEROS_TEST__) window.__tamperos_hx = {state: () => ({hxLoop, hxBusy, hxStatus, hxLastObs, hx}), hxNew, hxStep, setLoop: (v) => { hxLoop = v; }};

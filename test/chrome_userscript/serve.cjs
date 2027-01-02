@@ -9,6 +9,12 @@ http.createServer((q, r) => {
   const h = { 'Cache-Control': 'no-store' };
   if (u.startsWith('/cspx')) h['Content-Security-Policy'] = CSP.replace(" 'wasm-unsafe-eval'", '');   // и чужие хосты, и WebAssembly под запретом
   else if (u.startsWith('/csp')) h['Content-Security-Policy'] = CSP;
+  if (u === '/sse') {   // ответ «модели» потоком: ?t=<текст> кусками по 20 символов, формат OpenAI (tos4.mjs)
+    const t = new URL(q.url, 'http://x').searchParams.get('t') || '';
+    r.writeHead(200, { ...h, 'Content-Type': 'text/event-stream' });
+    let i = 0; const tick = () => { if (i >= t.length) { r.write('data: [DONE]\n\n'); return r.end(); } r.write('data: ' + JSON.stringify({ choices: [{ delta: { content: t.slice(i, i + 20) } }] }) + '\n\n'); i += 20; setTimeout(tick, 5); };
+    return tick();
+  }
   if (u === '/' || u.startsWith('/csp') || u.startsWith('/chat')) { r.writeHead(200, { ...h, 'Content-Type': 'text/html' }); return r.end(page); }
   if (u === '/us.js') {
     const raw = fs.readFileSync(us, 'utf8');

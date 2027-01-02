@@ -1,29 +1,50 @@
-# ТамперОС
+# ТамперОС (ветка tos4)
 
-Tampermonkey-скрипт — харнесс на любом сайте чата. С 0.4.0 **одна страница — один скрипт — своя машина**:
-скрипт сам поднимает Pyodide в воркере прямо на странице чата. Отдельной вкладки машины, GitHub Pages и канала
-между вкладками больше нет.
+Tampermonkey-скрипт — харнесс на любом сайте чата. **Одна страница — один скрипт — своя машина.** В tos4 машина одна:
+vos.js (воркер mach: BusyBox sh, tcc, CPython 3.12 в WebAssembly), Pyodide нет. Линия tos3 — та же ТамперОС на Pyodide.
 
 ```
-страница чата ── tamperos.user.js (мост, окно, петля) ── new Worker(blob: worker.js из @resource)
-                                                           └─ Pyodide 0.27.2 с cdn.jsdelivr.net, /home = IndexedDB этого сайта
+страница чата ── tamperos.user.js (мост, окно, петля) ── new Worker(blob: machworker.js из @resource)
+                                                           └─ пакеты vos.js и Python с cdn.jsdelivr.net, /home = IndexedDB этого сайта
 ```
 
 ## Установка и обновление
 1. В Chrome у расширения Tampermonkey включён «Разрешить пользовательские скрипты» (chrome://extensions → Tampermonkey → «Сведения»).
-2. Открыть https://raw.githubusercontent.com/vovach777/tamperos/main/tamperos.user.js — Tampermonkey покажет «Установить» или «Переустановить/Обновить».
-3. Дальше обновления сами: `@updateURL`/`@downloadURL` и ресурсы (`@resource worker`, `runner`, `hxzip`) — raw.githubusercontent.com. GitHub Pages не нужен.
+2. Открыть https://raw.githubusercontent.com/vovach777/tamperos/refs/heads/tos4/tamperos.user.js — Tampermonkey покажет «Установить» или «Переустановить/Обновить».
+3. Дальше обновления сами: `@updateURL`/`@downloadURL` — ветка tos4, ресурсы: `runner` (raw), `vosworker` (jsDelivr, закреплённый коммит vos.js).
+
+**tos3 и tos4 вместе.** Имя и namespace у них одни, поэтому в Tampermonkey это один скрипт: установка tos4 заменяет tos3
+(и обратно — установка tos3 по её ссылке), настройки сайтов (`tos.*`) общие. Если обе всё же стоят (tos3 под другим
+именем) и tos3 запустилась первой, tos4 видит её обёрнутый fetch и не запускается (строка в меню и журнале); если первой
+запустилась tos4, tos3 этого не проверяет — держи в Tampermonkey одну. Файлы /home машины Pyodide из tos3 этого
+сайта (IndexedDB «/home») tos4 не трогает; перенести их к себе — кнопка «перенести /home из tos3» во вкладке «машина».
+
+## 0.6.0 (ветка tos4): машина только vos.js
+- Кнопки ▶, петля, «подставка», вкладка «машина», отчёты и сохранение в /home — через машину vos.js (MACH: runDoc, cell,
+  cmd, read, write, ls). Выключателя в меню нет: машина поднимается по первому запросу (в Chrome около 1 с с Python).
+- Убраны Pyodide (`worker.js`, его `@resource`), hx v3 (`hxbrowser.zip`, `hxbrowser/`: он работает на Pyodide и остался
+  в tos3), выгрузка и загрузка zip во вкладке «машина», проверки Pyodide (`node_r8`, `home_persist`, `node_worker_shim`).
+- Документы идут в машину по одному: воркер mach 0.4.9 и 0.4.10 на два одновременных tvp отдаёт первому результат
+  второго (пример для hx: tvp-concurrent.cjs).
+- Настоящий `await` в слотах: документ с `await` раннер гоняет под `asyncio.run` (в Python машины asyncio есть); срок
+  слота в таком документе работает как в обычном.
+- «Что разрешает сайт» проверяет то, что нужно vos.js: WebAssembly, fetch с jsDelivr, IndexedDB в воркере
+  (importScripts больше не проверяется; eval и new Function машине не нужны).
+- Кнопку отправки сайта «подставка» не узнала, а запрос модели после «Начать» пошёл — ход засчитывается (раньше петля
+  ждала бы вечно), стартовый промпт уйдёт со следующим сообщением.
+- Чтение чатов (oxalpha, Gradio, Cohere) — как в tos3 0.5.11.
+- Проверки: `test/e2e_jsdom.cjs` и `test/vos_node.cjs` (машина vos.js в node: `VOS_DIR=<папка с mach/ и python3/>`,
+  `VOS_WORKER_FILE=<…>/mach/machworker.js`), `test/chrome_userscript/tos4.mjs` (Chrome, строгая CSP: подъём, «подставка»
+  с машиной, зависший слот, F5, две вкладки, перенос /home), `us.mjs`, `perms.mjs`, `bootfail.mjs`.
 
 ## Документация
 - [`docs/TVP.md`](docs/TVP.md): формат ТВП, главный инструмент веб-харнеса. Примеры на странице проверяет `python3 test/tvp_docs.py`.
 
 ## Файлы
 - `tamperos.user.js` — скрипт.
-- `worker.js` — воркер машины (Pyodide, /home в IDBFS, команды tvp/py/put/unzip/zip/ls/hx). Скрипт берёт его из `@resource`.
-- `runner_tamperos.py` — раннер ТВП, `hxbrowser.zip` (+ исходники `hxbrowser/`) — hx для вкладки «hx v3».
-- `test/` — проверки без браузера: `NODE_PATH=<node_modules с pyodide@0.27.2, fake-indexeddb, jsdom> node test/<файл>`:
-  `node_r8.cjs` (воркер: Раунд 8, /home, zip, hx, таймауты), `vos_node.cjs` (машина vos.js), `home_persist.cjs` (/home после F5 и при двух вкладках),
-  `e2e_jsdom.cjs` (мост, окно, петли), `busy_page.cjs`, `idle_cost.cjs <скрипт> [секунд]` (работа в простое).
+- `runner_tamperos.py` — раннер ТВП (машина получает его текст из `@resource runner`).
+- `test/` — проверки без браузера: `NODE_PATH=<node_modules с fake-indexeddb, jsdom> node test/<файл>`:
+  `vos_node.cjs` (машина vos.js), `e2e_jsdom.cjs` (мост, окно, петли), `busy_page.cjs`, `idle_cost.cjs <скрипт> [секунд]` (работа в простое).
 
 ## 0.5.4 (ветка tos3): промпт и раннер ТВП по замеру
 - Раннер: русские буквы в имени таблицы остаются в `prep__…`; пустая строка внутри `!def` — ошибка разбора, а не потерянный хвост.
