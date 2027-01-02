@@ -82,7 +82,7 @@ t('sleep в слоте прерван, следующий слот прошёл,
 
 // 5б. документы ТВП в Chrome против обычного CPython
 const DD = await page.evaluate(async () => {
-  const names = ['p10_pipe_escaped','p11_def_blank','p12_cyrillic_table','p1_init_prep','p2_float_timeout','p3_init_order','p4_pipe','p5_raises_any','p6_init_var','p7_timeout_float_fires','p8_init_prep_dunder','p9_init_override_journal','r8_mandatory'];
+  const names = ['p10_pipe_escaped','p11_def_blank','p12_cyrillic_table','p13_def_quotes','p1_init_prep','p2_float_timeout','p3_init_order','p4_pipe','p5_raises_any','p6_init_var','p7_timeout_float_fires','p8_init_prep_dunder','p9_init_override_journal','r8_mandatory'];
   let good = 0; const bad = [];
   for (const n of names) {
     const doc = await (await fetch('/docs/' + n + '.md')).text();

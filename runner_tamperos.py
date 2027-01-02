@@ -122,6 +122,33 @@ def parse_init(s):
                     out[k] = v.strip("'\"")
     return out
 
+def _quote(line, q):
+    """Тройная кавычка, открытая после этой строки кода, или "". q — открытая до неё"""
+    i = 0
+    while i < len(line):
+        if q:
+            if line[i] == "\\": i += 2
+            elif line.startswith(q, i): i += 3; q = ""
+            else: i += 1
+        elif line[i] == "#": break
+        elif line[i:i + 3] in ("\'\'\'", '"""'): q = line[i:i + 3]; i += 3
+        elif line[i] in "'\"":
+            c = line[i]; i += 1
+            while i < len(line) and line[i] != c: i += 2 if line[i] == "\\" else 1
+            i += 1
+        else: i += 1
+    return q
+
+def _body(lines, i):
+    """Где кончается тело !def, которое начинается со строки i. Внутри тройных кавычек пустая строка и строка без отступа его не кончают
+    (решение Владимира 02.01.2027: так пишут текст файла); кавычка, которую так и не закрыли, ничего не меняет."""
+    while i < len(lines) and lines[i].startswith((" ", "\t")) and lines[i].strip():
+        q, j = _quote(lines[i], ""), i + 1
+        while q and j < len(lines):
+            q = _quote(lines[j], q); j += 1
+        i = i + 1 if q else j
+    return i
+
 def parse_doc(text):
     items, i = [], 0
     lines = text.split("\n")
@@ -147,10 +174,8 @@ def parse_doc(text):
             continue
         if s.startswith("!def"):
             header = s[4:].strip()
-            body, i2 = [], i + 1
-            while i2 < len(lines) and lines[i2].startswith((" ", "\t")) and lines[i2].strip():
-                body.append(lines[i2])
-                i2 += 1
+            i2 = _body(lines, i + 1)
+            body = lines[i + 1:i2]
             items.append(("def", header, body))
             # Пустая строка кончает тело. Если дальше снова код с отступом, это продолжение функции, которое раньше
             # молча пропадало (решение Владимира 31.12.2026): громкая ошибка разбора, как у голого |.

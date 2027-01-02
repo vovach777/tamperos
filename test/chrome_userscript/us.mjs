@@ -25,7 +25,7 @@ const a1 = await A.evaluate(async () => { const M = window.__tamperos_k.MACH;
 t('машина поднялась на странице с CSP без unsafe-eval, команда и python3', a1.r.ok && /3\.\d+\.\d+/.test(a1.r.out) && a1.r.saved === true, JSON.stringify({ out: a1.r.out, err: a1.r.err, saved: a1.r.saved, store: a1.st.vosFiles.store }));
 // 13 documents
 const D = await A.evaluate(async () => {
-  const M = window.__tamperos_k.MACH, names = ['p10_pipe_escaped','p11_def_blank','p12_cyrillic_table','p1_init_prep','p2_float_timeout','p3_init_order','p4_pipe','p5_raises_any','p6_init_var','p7_timeout_float_fires','p8_init_prep_dunder','p9_init_override_journal','r8_mandatory'];
+  const M = window.__tamperos_k.MACH, names = ['p10_pipe_escaped','p11_def_blank','p12_cyrillic_table','p13_def_quotes','p1_init_prep','p2_float_timeout','p3_init_order','p4_pipe','p5_raises_any','p6_init_var','p7_timeout_float_fires','p8_init_prep_dunder','p9_init_override_journal','r8_mandatory'];
   let good = 0; const bad = [];
   for (const n of names) {
     const doc = await (await fetch('/docs/' + n + '.md')).text(), want = (await (await fetch('/expected/' + n + '.txt')).text()).replace(/\n$/, '');
